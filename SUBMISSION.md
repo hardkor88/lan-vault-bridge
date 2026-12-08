@@ -11,7 +11,7 @@ and push the contents of this folder:
 ```bash
 git init
 git add .
-git commit -m "Release 1.1.0"
+git commit -m "Release 2.0.0"
 git branch -M main
 git remote add origin https://github.com/hardkor88/lan-vault-bridge.git
 git push -u origin main
@@ -28,16 +28,16 @@ attached to the GitHub Release by the workflow.
 
 ## 2. Create the release
 
-The tag must exactly match `version` in `manifest.json` — `1.1.0`, without a `v`
+The tag must exactly match `version` in `manifest.json` — `2.0.0`, without a `v`
 prefix.
 
 ```bash
-git tag 1.1.0
-git push origin 1.1.0
+git tag 2.0.0
+git push origin 2.0.0
 ```
 
-If an earlier version is already published, commit the 1.1.0 changes, push them to
-`main`, then create the `1.1.0` tag. The review dashboard will pick up the new
+If an earlier version is already published, commit the 2.0.0 changes, push them to
+`main`, then create the `2.0.0` tag. The review dashboard will pick up the new
 release with the “Check for new releases” button.
 
 The workflow in `.github/workflows/release.yml` runs on the tag, verifies the tag
@@ -52,7 +52,7 @@ After the workflow finishes, open the release and confirm that it is **not** a
 draft and **not** a pre-release.
 
 You can also create the release manually: run `npm ci && npm run build`, then
-create a release for tag `1.1.0` and attach the three files above.
+create a release for tag `2.0.0` and attach the three files above.
 
 ## 3. Submit the plugin entry
 
@@ -72,8 +72,9 @@ create a release for tag `1.1.0` and attach the three files above.
 3. Commit with a message such as `Add plugin: LAN Vault Bridge`.
 4. Open a pull request against `obsidianmd/obsidian-releases:master`.
 5. Fill in the PR template and mention:
-   - the build and typecheck pass; the API, manifest, diff, upload/download and
-     tombstone flows were smoke-tested against a fake vault;
+   - the build and typecheck pass; the API, manifest, diff, upload/download,
+     tombstone and hub-sync flows were tested with a Node smoke test and a live
+     Obsidian desktop run;
    - the mobile UI still needs a real-device test before you submit;
    - `isDesktopOnly: false`; Node modules are loaded lazily only in the desktop branch;
    - `Vault.adapter` is used only for the plugin manifest, while user files go through
@@ -85,7 +86,7 @@ create a release for tag `1.1.0` and attach the three files above.
 - [ ] `manifest.json` id is unique: `lan-vault-bridge` (checked against the directory).
 - [ ] Name does not contain “Obsidian”: “LAN Vault Bridge”.
 - [ ] Description is 250 characters or fewer, ends with a period and starts with a verb.
-- [ ] `version` is `1.1.0`; release tag is `1.1.0`.
+- [ ] `version` is `2.0.0`; release tag is `2.0.0`.
 - [ ] `minAppVersion` is justified: `1.13.0` (declarative settings).
 - [ ] `author` is a person/nickname, `authorUrl` points to GitHub.
 - [ ] `LICENSE` (MIT) exists in the repository root.
@@ -108,7 +109,7 @@ needs Node.
 ## 6. Automated review recommendations
 
 The review bot may show these as “Recommendation” (not failures). What was done in
-1.0.1/1.0.2/1.1.0:
+1.0.1/1.0.2/1.1.0/2.0.0:
 
 - **Local Storage** — removed. Automatic language detection now uses the
   Obsidian/moment locale and the browser language only.

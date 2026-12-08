@@ -1,13 +1,24 @@
 import { Notice, Platform, Plugin } from 'obsidian';
-import type { LanSyncSettings, PingResponse, SyncHost } from './types';
+import type {
+	HubCommand,
+	HubCommandAckStatus,
+	HubDeviceView,
+	HubSyncRequestResult,
+	LanSyncSettings,
+	PingResponse,
+	SyncHost,
+	SyncRunOutcome,
+} from './types';
 import { DEFAULT_SERVER_PORT, DEFAULT_SETTINGS } from './types';
 import { ManifestManager } from './manifest';
+import { DeviceRegistry } from './devices';
 import { DesktopSyncServer } from './server';
 import { SyncClient } from './client';
 import { LanSyncSettingTab } from './settings';
 import { SyncReviewModal } from './ui/SyncReviewModal';
+import { HubDevicesModal } from './ui/HubDevicesModal';
 import { setUiLanguage, t } from './i18n';
-import { debugLog, errorLog, setDebugLogging } from './logger';
+import { debugLog, errorLog, setDebugLogging, warnLog } from './logger';
 import {
 	connectionJson,
 	copyText,
@@ -17,16 +28,25 @@ import {
 	randomHex,
 } from './utils';
 
+/** Как часто клиент спрашивает хаб о команде синхронизации. */
+const HUB_POLL_INTERVAL_MS = 10_000;
+
 export default class LanSyncPlugin extends Plugin implements SyncHost {
 	override settings: LanSyncSettings = { ...DEFAULT_SETTINGS };
 	manager!: ManifestManager;
 	server: DesktopSyncServer | null = null;
+	/** Реестр устройств хаба; существует только на desktop. */
+	devices: DeviceRegistry | null = null;
 
 	private statusBarEl: HTMLElement | null = null;
 	private syncClient: SyncClient | null = null;
 	private syncing = false;
 	private restartTimer: number | null = null;
 	private unloaded = false;
+	private ready = false;
+	private hubPollTimer: number | null = null;
+	private hubPolling = false;
+	private reviewModalOpen = false;
 
 	override async onload(): Promise<void> {
 		await this.loadSettings();
@@ -35,6 +55,10 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 
 		this.manager = new ManifestManager(this);
 		await this.manager.load();
+		if (Platform.isDesktop) {
+			this.devices = new DeviceRegistry(this);
+			await this.devices.load();
+		}
 
 		this.addSettingTab(new LanSyncSettingTab(this.app, this));
 		this.registerCommands();
@@ -43,6 +67,10 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		if (this.statusBarEl) {
 			this.statusBarEl.addClass('lan-sync-status');
 			this.registerDomEvent(this.statusBarEl, 'click', () => {
+				if (Platform.isDesktop && this.server?.isRunning) {
+					this.openHubDevices();
+					return;
+				}
 				void this.runSync();
 			});
 		}
@@ -65,6 +93,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			void this.handleLayoutReady();
 		});
 
+		this.ready = true;
 		if (Platform.isDesktop && this.settings.serverEnabled) {
 			void this.startServer();
 		}
@@ -72,6 +101,8 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 
 	override onunload(): void {
 		this.unloaded = true;
+		this.ready = false;
+		this.stopHubPolling();
 		if (this.restartTimer !== null) {
 			window.clearTimeout(this.restartTimer);
 			this.restartTimer = null;
@@ -80,6 +111,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		if (this.manager) {
 			this.manager.flush();
 		}
+		this.devices?.flush();
 	}
 
 	getSettings(): LanSyncSettings {
@@ -90,6 +122,12 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		await this.saveData(this.settings);
 		setUiLanguage(this.settings.uiLanguage);
 		setDebugLogging(this.settings.debugLogging);
+		if (!this.settings.hubSyncEnabled) {
+			this.server?.clearCommands();
+		}
+		if (this.ready) {
+			this.updateHubPolling();
+		}
 		this.updateStatusBar();
 	}
 
@@ -119,7 +157,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	}
 
 	async startServer(): Promise<void> {
-		if (!Platform.isDesktop || this.unloaded) {
+		if (!Platform.isDesktop || this.unloaded || !this.devices) {
 			return;
 		}
 		await this.stopServer();
@@ -128,6 +166,8 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			this.manager,
 			() => this.settings,
 			this.manifest.version,
+			this.devices,
+			() => this.updateStatusBar(),
 		);
 		try {
 			const port = await server.start();
@@ -175,10 +215,13 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		}, 800);
 	}
 
-	async runSync(): Promise<void> {
-		if (this.syncing) {
+	async runSync(
+		options: { origin?: 'user' | 'hub'; hubName?: string } = {},
+	): Promise<SyncRunOutcome> {
+		const origin = options.origin ?? 'user';
+		if (this.syncing || this.reviewModalOpen) {
 			new Notice(t('Sync is already running.', 'Синхронизация уже выполняется.'));
-			return;
+			return { status: 'busy' };
 		}
 		if (!this.settings.clientHost.trim()) {
 			new Notice(
@@ -193,13 +236,24 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 						),
 				8000,
 			);
-			this.openSettings();
-			return;
+			if (origin === 'user') {
+				this.openSettings();
+			}
+			return { status: 'not-configured' };
 		}
 
 		this.syncing = true;
 		this.updateStatusBar();
-		const progress = new Notice(t('Scanning the vault…', 'Сканирование хранилища…'), 0);
+		const progress = new Notice(
+			origin === 'hub'
+				? t(
+						'The hub “{hub}” requested a sync. Scanning the vault…',
+						'Хаб «{hub}» запросил синхронизацию. Сканирование хранилища…',
+						{ hub: options.hubName ?? t('Desktop', 'ПК') },
+					)
+				: t('Scanning the vault…', 'Сканирование хранилища…'),
+			0,
+		);
 		try {
 			await this.manager.reconcile((scanned, total) => {
 				if (total > 0 && (scanned === total || scanned % 100 === 0)) {
@@ -223,9 +277,18 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 						'Хранилища идентичны: изменений не обнаружено',
 					),
 				);
-				return;
+				return { status: 'identical' };
 			}
-			new SyncReviewModal(this.app, this, diff).open();
+			this.reviewModalOpen = true;
+			try {
+				new SyncReviewModal(this.app, this, diff, () => {
+					this.reviewModalOpen = false;
+				}).open();
+			} catch (error) {
+				this.reviewModalOpen = false;
+				throw error;
+			}
+			return { status: 'review' };
 		} catch (error) {
 			progress.hide();
 			errorLog('Sync failed.', error);
@@ -235,9 +298,208 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 				}),
 				12000,
 			);
+			return { status: 'error', message: errorMessage(error) };
 		} finally {
 			this.syncing = false;
 			this.updateStatusBar();
+		}
+	}
+
+	/** Список известных устройств с онлайн-статусом и последней командой. */
+	getHubDevices(): HubDeviceView[] {
+		const registry = this.devices;
+		if (!registry) {
+			return [];
+		}
+		const devices = registry.list();
+		if (devices.length === 0) {
+			return [];
+		}
+		const latest = new Map<string, HubCommand>();
+		for (const command of this.server?.getCommands() ?? []) {
+			if (!latest.has(command.deviceId)) {
+				latest.set(command.deviceId, command);
+			}
+		}
+		return devices.map((device) => ({
+			device,
+			online: registry.isOnline(device),
+			command: latest.get(device.id) ?? null,
+		}));
+	}
+
+	/** Ставит команду синхронизации в очередь (только с ПК-хаба). */
+	requestHubSync(deviceIds?: string[]): HubSyncRequestResult {
+		if (!Platform.isDesktop) {
+			throw new Error(
+				t(
+					'Only the desktop hub can start sync with other devices.',
+					'Запускать синхронизацию с другими устройствами может только ПК-хаб.',
+				),
+			);
+		}
+		if (!this.settings.hubSyncEnabled) {
+			throw new Error(
+				t(
+					'Hub-initiated sync is disabled in the plugin settings.',
+					'Синхронизация по запросу хаба выключена в настройках плагина.',
+				),
+			);
+		}
+		if (!this.server?.isRunning) {
+			throw new Error(
+				t(
+					'The LAN server is not running. Start it in the server settings.',
+					'LAN-сервер не запущен. Запустите его в настройках сервера.',
+				),
+			);
+		}
+		return this.server.requestSync(deviceIds);
+	}
+
+	/** Обёртка для кнопок настроек: показывает понятный Notice вместо исключения. */
+	async triggerHubSync(deviceIds?: string[]): Promise<void> {
+		try {
+			const result = this.requestHubSync(deviceIds);
+			if (result.requested === 0) {
+				const known = this.devices?.size ?? 0;
+				new Notice(
+					result.skipped > 0
+						? t(
+								'All devices are already syncing.',
+								'Все выбранные устройства уже синхронизируются.',
+							)
+						: known > 0
+							? t(
+									'No devices are online right now. Open Obsidian on the device and wait for it to check in.',
+									'Сейчас нет устройств на связи. Откройте Obsidian на устройстве и дождитесь подключения.',
+								)
+							: t(
+									'No connected devices yet. Open Obsidian on the phone once so it appears in the list.',
+									'Пока нет подключённых устройств. Откройте Obsidian на телефоне один раз, чтобы устройство появилось в списке.',
+								),
+					10000,
+				);
+				return;
+			}
+			new Notice(
+				t(
+					'Sync requested for {count} device(s). The phone will start when it checks in (about 10 s).',
+					'Запрошена синхронизация для {count} устр. Телефон начнёт, когда выйдет на связь (около 10 с).',
+					{ count: result.requested },
+				),
+				8000,
+			);
+		} catch (error) {
+			new Notice(errorMessage(error), 10000);
+		}
+	}
+
+	openHubDevices(): void {
+		if (!Platform.isDesktop) {
+			return;
+		}
+		new HubDevicesModal(this.app, this).open();
+	}
+
+	/** Запускает/останавливает опрос хаба после смены настроек или видимости окна. */
+	updateHubPolling(): void {
+		if (!this.ready || !this.canPollHub()) {
+			this.stopHubPolling();
+			return;
+		}
+		if (this.hubPollTimer !== null) {
+			return;
+		}
+		this.hubPollTimer = window.setInterval(() => {
+			void this.pollHubCommand();
+		}, HUB_POLL_INTERVAL_MS);
+		void this.pollHubCommand();
+	}
+
+	private stopHubPolling(): void {
+		if (this.hubPollTimer !== null) {
+			window.clearInterval(this.hubPollTimer);
+			this.hubPollTimer = null;
+		}
+	}
+
+	private canPollHub(): boolean {
+		if (!this.settings.hubSyncEnabled) {
+			return false;
+		}
+		if (!this.settings.clientHost.trim() || !this.settings.clientToken.trim()) {
+			return false;
+		}
+		if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+			return false;
+		}
+		return true;
+	}
+
+	/** Один цикл опроса: забрать команду, выполнить, подтвердить результат. */
+	private async pollHubCommand(): Promise<void> {
+		if (
+			this.hubPolling
+			|| this.syncing
+			|| this.reviewModalOpen
+			|| !this.canPollHub()
+		) {
+			return;
+		}
+		this.hubPolling = true;
+		let commandId: string | null = null;
+		try {
+			const command = await this.getClient().fetchHubCommand(this.settings.deviceId);
+			if (!command || !this.canPollHub()) {
+				return;
+			}
+			commandId = command.id;
+			await this.ackHubCommand(command.id, 'started');
+			const outcome = await this.runSync({ origin: 'hub', hubName: command.hubName });
+			switch (outcome.status) {
+				case 'review':
+				case 'identical':
+				case 'error':
+					await this.ackHubCommand(command.id, outcome.status, outcome.message);
+					break;
+				case 'busy':
+					await this.ackHubCommand(
+						command.id,
+						'error',
+						t('The device is busy with another sync.', 'Устройство занято другой синхронизацией.'),
+					);
+					break;
+				case 'not-configured':
+					await this.ackHubCommand(
+						command.id,
+						'error',
+						t(
+							'Sync is not configured on this device.',
+							'На этом устройстве не настроена синхронизация.',
+						),
+					);
+					break;
+			}
+		} catch (error) {
+			debugLog('Hub command polling failed.', error);
+			if (commandId) {
+				await this.ackHubCommand(commandId, 'error', errorMessage(error));
+			}
+		} finally {
+			this.hubPolling = false;
+		}
+	}
+
+	private async ackHubCommand(
+		id: string,
+		status: HubCommandAckStatus,
+		message?: string,
+	): Promise<void> {
+		try {
+			await this.getClient().ackHubCommand(id, status, message);
+		} catch (error) {
+			warnLog('Failed to acknowledge a hub command.', error);
 		}
 	}
 
@@ -295,7 +557,10 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 
 	private getClient(): SyncClient {
 		if (!this.syncClient) {
-			this.syncClient = new SyncClient(() => this.settings);
+			this.syncClient = new SyncClient(
+				() => this.settings,
+				() => this.manifest.version,
+			);
 		}
 		return this.syncClient;
 	}
@@ -320,6 +585,9 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		}
 		if (typeof this.settings.debugLogging !== 'boolean') {
 			this.settings.debugLogging = false;
+		}
+		if (typeof this.settings.hubSyncEnabled !== 'boolean') {
+			this.settings.hubSyncEnabled = true;
 		}
 		if (!this.settings.authToken) {
 			this.settings.authToken = randomHex(16);
@@ -406,6 +674,39 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 				return true;
 			},
 		});
+		this.addCommand({
+			id: 'hub-devices',
+			name: t('Hub: connected devices', 'Хаб: подключённые устройства'),
+			checkCallback: (checking) => {
+				if (!Platform.isDesktop || !this.server?.isRunning) {
+					return false;
+				}
+				if (!checking) {
+					this.openHubDevices();
+				}
+				return true;
+			},
+		});
+		this.addCommand({
+			id: 'hub-sync-all',
+			name: t(
+				'Hub: sync with all devices',
+				'Хаб: синхронизировать со всеми устройствами',
+			),
+			checkCallback: (checking) => {
+				if (
+					!Platform.isDesktop
+					|| !this.settings.hubSyncEnabled
+					|| !this.server?.isRunning
+				) {
+					return false;
+				}
+				if (!checking) {
+					void this.triggerHubSync();
+				}
+				return true;
+			},
+		});
 	}
 
 	private async testConnection(): Promise<void> {
@@ -465,11 +766,15 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			return;
 		}
 		this.registerVaultEvents();
+		this.registerDomEvent(document, 'visibilitychange', () => {
+			this.updateHubPolling();
+		});
 		try {
 			await this.manager.reconcile();
 		} catch (error) {
 			errorLog('Initial manifest reconciliation failed.', error);
 		}
+		this.updateHubPolling();
 		this.updateStatusBar();
 	}
 
@@ -514,9 +819,12 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			text = t('LAN: syncing…', 'LAN: синхронизация…');
 		} else if (Platform.isDesktop) {
 			if (this.server?.isRunning) {
-				text = t('LAN: server :{port}', 'LAN: сервер :{port}', {
-					port: this.server.getPort(),
-				});
+				const count = this.devices?.size ?? 0;
+				text = t(
+					'LAN: server :{port} · {count} device(s)',
+					'LAN: сервер :{port} · {count} устр.',
+					{ port: this.server.getPort(), count },
+				);
 			} else if (this.settings.serverEnabled) {
 				text = t('LAN: server not running', 'LAN: сервер не запущен');
 			} else {
@@ -528,12 +836,32 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 				: t('LAN: not configured', 'LAN: не настроен');
 		}
 		this.statusBarEl.setText(text);
-		this.statusBarEl.setAttribute(
-			'title',
-			t(
-				'LAN Vault Bridge — click to sync',
-				'LAN Vault Bridge — нажмите, чтобы синхронизировать',
-			),
+		this.statusBarEl.setAttribute('title', this.statusBarTitle());
+	}
+
+	private statusBarTitle(): string {
+		if (Platform.isDesktop && this.server?.isRunning) {
+			const devices = this.getHubDevices();
+			if (devices.length === 0) {
+				return t(
+					'LAN Vault Bridge — no devices have connected yet. Click to open the device list.',
+					'LAN Vault Bridge — устройства ещё не подключались. Нажмите, чтобы открыть список.',
+				);
+			}
+			const online = devices.filter((view) => view.online).length;
+			const names = devices
+				.slice(0, 6)
+				.map((view) => `${view.device.name}${view.online ? ' ●' : ''}`)
+				.join(', ');
+			return t(
+				'LAN Vault Bridge — {count} device(s), {online} online: {names}. Click to open the device list.',
+				'LAN Vault Bridge — {count} устр., {online} онлайн: {names}. Нажмите, чтобы открыть список.',
+				{ count: devices.length, online, names },
+			);
+		}
+		return t(
+			'LAN Vault Bridge — click to sync',
+			'LAN Vault Bridge — нажмите, чтобы синхронизировать',
 		);
 	}
 }

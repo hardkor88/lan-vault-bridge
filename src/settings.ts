@@ -121,6 +121,29 @@ export class LanSyncSettingTab extends PluginSettingTab {
 
 			items.push({
 				type: 'group',
+				heading: t('Hub devices', 'Устройства хаба'),
+				items: [
+					{
+						name: t('Connected devices', 'Подключённые устройства'),
+						desc: this.hubSummaryText(),
+						render: (setting) => this.renderHubDevices(setting),
+					},
+					{
+						name: t(
+							'Allow the hub to start sync',
+							'Разрешить хабу запускать синхронизацию',
+						),
+						desc: t(
+							'The hub can queue a sync for connected devices. Devices check in about every 10 seconds while Obsidian is open, then run their usual review window. Turn this off to forbid remote-started sync.',
+							'Хаб может поставить синхронизацию в очередь для подключённых устройств. Устройства выходят на связь примерно раз в 10 секунд, пока Obsidian открыт, и открывают своё обычное окно проверки. Выключите, чтобы запретить запуск синхронизации с хаба.',
+						),
+						control: { type: 'toggle' as const, key: 'hubSyncEnabled' },
+					},
+				],
+			});
+
+			items.push({
+				type: 'group',
 				heading: t('Pairing a phone', 'Сопряжение телефона'),
 				items: [
 					{
@@ -210,6 +233,26 @@ export class LanSyncSettingTab extends PluginSettingTab {
 				},
 			],
 		});
+
+		if (Platform.isMobile) {
+			items.push({
+				type: 'group',
+				heading: t('Requests from the hub', 'Запросы от хаба'),
+				items: [
+					{
+						name: t(
+							'Allow the hub to start sync',
+							'Разрешить хабу запускать синхронизацию',
+						),
+						desc: t(
+							'This device checks the hub about every 10 seconds and starts the usual sync review when the hub asks. Works while Obsidian is open. Turn it off to stop polling and ignore hub requests.',
+							'Устройство опрашивает хаб примерно раз в 10 секунд и открывает обычное окно проверки, когда хаб попросит. Работает, пока Obsidian открыт. Выключите, чтобы не опрашивать хаб и игнорировать его запросы.',
+						),
+						control: { type: 'toggle' as const, key: 'hubSyncEnabled' },
+					},
+				],
+			});
+		}
 
 		const configDir = this.app.vault.configDir;
 		items.push({
@@ -438,6 +481,12 @@ export class LanSyncSettingTab extends PluginSettingTab {
 				settings.debugLogging = Boolean(value);
 				setDebugLogging(settings.debugLogging);
 				break;
+			}
+			case 'hubSyncEnabled': {
+				settings.hubSyncEnabled = Boolean(value);
+				await this.plugin.saveSettings();
+				this.update();
+				return;
 			}
 			default:
 				return;
@@ -714,6 +763,58 @@ export class LanSyncSettingTab extends PluginSettingTab {
 					.setCta()
 					.onClick(() => {
 						void this.plugin.runSync();
+					});
+			});
+	}
+
+	private hubSummaryText(): string {
+		const views = this.plugin.getHubDevices();
+		if (views.length === 0) {
+			return t(
+				'No devices have connected yet. A device appears here after its first check-in; the list shows IP, version and the last sync.',
+				'Устройства ещё не подключались. Устройство появится здесь после первого выхода на связь; в списке видны IP, версия и последняя синхронизация.',
+			);
+		}
+		const online = views.filter((view) => view.online).length;
+		return t(
+			'Known: {known}. Online now: {online}. The full list shows IP, version and the last sync.',
+			'Известно: {known}. На связи сейчас: {online}. В полном списке — IP, версия и последняя синхронизация.',
+			{ known: views.length, online },
+		);
+	}
+
+	private renderHubDevices(setting: Setting): void {
+		const enabled = Boolean(this.plugin.server?.isRunning) && this.plugin.settings.hubSyncEnabled;
+		setting
+			.addButton((button) => {
+				button
+					.setButtonText(t('Device list', 'Список устройств'))
+					.onClick(() => {
+						this.plugin.openHubDevices();
+					});
+			})
+			.addButton((button) => {
+				button
+					.setButtonText(t('Sync all', 'Синхронизировать все'))
+					.setCta()
+					.setDisabled(!enabled)
+					.setTooltip(
+						enabled
+							? t(
+									'Queue a sync for every connected device',
+									'Поставить синхронизацию в очередь для всех подключённых устройств',
+								)
+							: t(
+									'The LAN server is not running or hub-initiated sync is disabled.',
+									'LAN-сервер не запущен или синхронизация с хаба выключена.',
+								),
+					)
+					.onClick(() => {
+						const online = this.plugin
+							.getHubDevices()
+							.filter((view) => view.online)
+							.map((view) => view.device.id);
+						void this.plugin.triggerHubSync(online);
 					});
 			});
 	}

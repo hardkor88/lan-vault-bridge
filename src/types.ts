@@ -68,6 +68,86 @@ export interface PingResponse {
 	version: string;
 }
 
+/** Версия схемы файла devices.json (реестр устройств хаба). */
+export const DEVICES_SCHEMA_VERSION = 1;
+
+/**
+ * Устройство, которое хотя бы раз подключалось к этому хабу.
+ * Реестр нужен, чтобы ПК показывал количество устройств и мог инициировать синхронизацию.
+ */
+export interface PairedDevice {
+	id: string;
+	name: string;
+	version: string;
+	platform: string;
+	address: string;
+	firstSeen: number;
+	lastSeen: number;
+	lastSyncAt?: number;
+	syncCount: number;
+}
+
+export interface KnownDevicesFile {
+	schemaVersion: number;
+	devices: PairedDevice[];
+}
+
+/**
+ * Команда, которую хаб ставит в очередь для устройства.
+ * Устройство забирает её опросом (GET /api/hub/commands) и подтверждает через ack.
+ */
+export type HubCommandStatus =
+	| 'pending'
+	| 'delivered'
+	| 'started'
+	| 'review'
+	| 'identical'
+	| 'error'
+	| 'timeout';
+
+export interface HubCommand {
+	id: string;
+	type: 'sync';
+	deviceId: string;
+	deviceName: string;
+	hubName: string;
+	createdAt: number;
+	deliveredAt?: number;
+	status: HubCommandStatus;
+	message?: string;
+}
+
+/** Команда в том виде, в каком её получает клиент. */
+export interface HubCommandNotice {
+	id: string;
+	type: 'sync';
+	createdAt: number;
+	hubName: string;
+}
+
+export type HubCommandAckStatus = 'started' | 'review' | 'identical' | 'error';
+
+export interface HubSyncRequestResult {
+	requested: number;
+	skipped: number;
+	commands: HubCommand[];
+}
+
+/** Итог одного запуска runSync(): используется для ack хабу. */
+export type SyncRunStatus = 'review' | 'identical' | 'error' | 'busy' | 'not-configured';
+
+export interface SyncRunOutcome {
+	status: SyncRunStatus;
+	message?: string;
+}
+
+/** Строка списка устройств в окне хаба. */
+export interface HubDeviceView {
+	device: PairedDevice;
+	online: boolean;
+	command: HubCommand | null;
+}
+
 export interface ApiErrorBody {
 	status: 'error';
 	message: string;
@@ -110,6 +190,12 @@ export interface LanSyncSettings {
 	/** Number of file transfers performed in parallel (1–6). */
 	parallelTransfers: number;
 	excludedFolders: string[];
+	/**
+	 * Разрешить синхронизацию по запросу хаба.
+	 * На ПК-хабе включает кнопку «Синхронизировать все устройства» и очередь команд.
+	 * На телефоне/клиенте разрешает фоновый опрос хаба и выполнение его команд.
+	 */
+	hubSyncEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: LanSyncSettings = {
@@ -127,6 +213,7 @@ export const DEFAULT_SETTINGS: LanSyncSettings = {
 	maxFileSizeMb: 50,
 	parallelTransfers: 4,
 	excludedFolders: [],
+	hubSyncEnabled: true,
 };
 
 /**

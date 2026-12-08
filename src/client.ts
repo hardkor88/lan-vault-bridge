@@ -1,9 +1,11 @@
-import { requestUrl } from 'obsidian';
+import { Platform, requestUrl } from 'obsidian';
 import type { RequestUrlResponse } from 'obsidian';
 import { sha256Hex } from './manifest';
 import type {
 	DownloadedFile,
 	FileMetadata,
+	HubCommandAckStatus,
+	HubCommandNotice,
 	LanSyncSettings,
 	PingResponse,
 	SyncDiff,
@@ -43,9 +45,11 @@ interface SendOptions {
  */
 export class SyncClient {
 	private readonly getSettings: () => LanSyncSettings;
+	private readonly getVersion: () => string;
 
-	constructor(getSettings: () => LanSyncSettings) {
+	constructor(getSettings: () => LanSyncSettings, getVersion: () => string = () => '') {
 		this.getSettings = getSettings;
+		this.getVersion = getVersion;
 	}
 
 	get baseUrl(): string {
@@ -182,6 +186,51 @@ export class SyncClient {
 		return payload as FileMetadata;
 	}
 
+	/**
+	 * Забирает команду хаба (если есть). Возвращает null, когда очередь пуста
+	 * или функция «синхронизация с хаба» выключена на сервере.
+	 */
+	async fetchHubCommand(deviceId: string): Promise<HubCommandNotice | null> {
+		const response = await this.send({
+			url: `${this.baseUrl}/api/hub/commands?deviceId=${encodeURIComponent(deviceId)}`,
+			method: 'GET',
+			headers: this.authHeaders(),
+			timeoutMs: Math.min(this.getSettings().requestTimeoutMs, 15000),
+		});
+		const payload = response.json as { command?: unknown } | null;
+		const raw = payload?.command;
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+			return null;
+		}
+		const record = raw as Record<string, unknown>;
+		if (typeof record.id !== 'string' || !record.id || record.type !== 'sync') {
+			return null;
+		}
+		return {
+			id: record.id,
+			type: 'sync',
+			createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
+			hubName: typeof record.hubName === 'string' ? record.hubName : t('Desktop', 'ПК'),
+		};
+	}
+
+	/** Подтверждает хабу, что команда принята, выполнена или завершилась ошибкой. */
+	async ackHubCommand(
+		id: string,
+		status: HubCommandAckStatus,
+		message?: string,
+	): Promise<void> {
+		const body = message ? { id, status, message } : { id, status };
+		await this.send({
+			url: `${this.baseUrl}/api/hub/commands/ack`,
+			method: 'POST',
+			headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+			body: JSON.stringify(body),
+			contentType: 'application/json',
+			timeoutMs: Math.min(this.getSettings().requestTimeoutMs, 15000),
+		});
+	}
+
 	private parseMetadata(response: RequestUrlResponse, fallbackPath: string): FileMetadata {
 		const payload = response.json as Partial<FileMetadata> | null;
 		if (!payload || typeof payload.sha256 !== 'string' || !payload.sha256) {
@@ -217,7 +266,27 @@ export class SyncClient {
 				'no_token',
 			);
 		}
-		return { Authorization: `Bearer ${token}`, ...extra };
+		return {
+			Authorization: `Bearer ${token}`,
+			...this.deviceHeaders(),
+			...extra,
+		};
+	}
+
+	/**
+	 * Идентификация устройства в каждом запросе. По этим заголовкам хаб ведёт
+	 * реестр устройств и показывает их количество, даже если устройство просто
+	 * проверяет соединение.
+	 */
+	private deviceHeaders(): Record<string, string> {
+		const settings = this.getSettings();
+		const name = (settings.deviceName || '').trim() || 'Obsidian';
+		return {
+			'X-Device-Id': settings.deviceId,
+			'X-Device-Name': encodeURIComponent(name),
+			'X-Device-Version': this.getVersion(),
+			'X-Device-Platform': Platform.isMobile ? 'mobile' : 'desktop',
+		};
 	}
 
 	private async send(options: SendOptions): Promise<RequestUrlResponse> {

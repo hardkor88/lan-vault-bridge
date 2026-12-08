@@ -2,6 +2,52 @@
 
 All notable changes to LAN Vault Bridge are documented in this file.
 
+## 2.0.0 — 2026-12-08
+
+### Added
+
+- **Hub device registry.** The desktop remembers every device that has ever
+  connected (name, IP, version, platform, first/last seen, last sync) in
+  `.obsidian/plugins/lan-vault-bridge/devices.json`.
+- **Device count on the hub.** The status bar now shows the number of known
+  devices, and **Settings → Hub devices** shows how many are online right now.
+- **Hub-initiated sync.** From the hub you can now start a sync on every
+  connected device, or on a single device, instead of only starting it from the
+  phone. Devices receive the request by polling the hub about every 10 seconds
+  while Obsidian is open, then run their usual review window with all per-file
+  confirmations. No file is applied silently.
+- **“Hub devices” window**: online indicator, IP, version, last seen, last sync,
+  per-device Sync button and live status (waiting, delivered, syncing, review
+  opened, no changes, error, no response).
+- **“Allow the hub to start sync”** toggle (on by default). On the hub it hides
+  the hub-sync actions and stops queueing commands; on a client it stops polling
+  and ignores hub requests.
+- **Commands**: “Hub: connected devices” and “Hub: sync with all devices”.
+- **API**: `POST /api/hub/sync`, `GET /api/hub/commands`,
+  `POST /api/hub/commands/ack`; every authenticated request now registers the
+  device through `X-Device-Id`, `X-Device-Name`, `X-Device-Version` and
+  `X-Device-Platform` headers.
+- A status-bar click on a running hub opens the device list instead of trying to
+  sync to a non-existent client.
+
+### Changed
+
+- The status-bar text on the desktop includes the device count
+  (`LAN: server :27123 · 2 device(s)`).
+- `runSync()` now returns a result object so hub commands can be acknowledged
+  with an accurate status.
+- A sync cannot be started twice while a review window is already open.
+
+### Compatibility
+
+- Devices must run 2.0.0 to receive hub-initiated sync requests; older clients
+  still sync normally when they start the sync themselves.
+- The hub keeps polling only while Obsidian is open and the window is visible.
+  A device that is closed or backgrounded stays in the list as offline and
+  receives the next request after it comes back.
+- The feature is off in one click and never applies changes without the usual
+  review window.
+
 ## 1.1.0 — 2026-11-24
 
 ### Added

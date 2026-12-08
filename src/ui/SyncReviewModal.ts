@@ -120,6 +120,7 @@ function defaultActionFor(reason: ConflictReason): 'upload' | 'download' {
 export class SyncReviewModal extends Modal {
 	private readonly plugin: LanSyncPlugin;
 	private readonly diff: SyncDiff;
+	private readonly onClosed?: () => void;
 	private readonly conflictViews: ConflictView[] = [];
 	private readonly contentViews: ContentView[] = [];
 	private readonly bulkButtons: HTMLButtonElement[] = [];
@@ -130,10 +131,16 @@ export class SyncReviewModal extends Modal {
 	private closed = false;
 	private completionAnnounced = false;
 
-	constructor(app: App, plugin: LanSyncPlugin, diff: SyncDiff) {
+	constructor(
+		app: App,
+		plugin: LanSyncPlugin,
+		diff: SyncDiff,
+		onClosed?: () => void,
+	) {
 		super(app);
 		this.plugin = plugin;
 		this.diff = diff;
+		this.onClosed = onClosed;
 	}
 
 	override onOpen(): void {
@@ -199,6 +206,7 @@ export class SyncReviewModal extends Modal {
 			view.objectUrls.length = 0;
 		}
 		this.contentEl.empty();
+		this.onClosed?.();
 	}
 
 	private renderConflictSection(): void {
