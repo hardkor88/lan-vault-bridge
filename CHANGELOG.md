@@ -2,6 +2,73 @@
 
 All notable changes to LAN Vault Bridge are documented in this file.
 
+## 2.1.0 — 2026-12-31
+
+### Added
+
+- **Host role.** Desktop settings have a **Host** toggle. The host is the only
+  desktop in a paired set that stores the shared history, owns the device list and
+  can manage access. Turning host mode on on a paired client forgets its old client
+  connection; turning it off turns the desktop into a client and stops the server.
+  A phone cannot be a host.
+- **Central host history.** Fresh versions are captured before a sync overwrites or
+  deletes a file on either side. The host stores only changed files, deduplicates
+  identical content by SHA-256 and keeps the previous versions of all devices for
+  7 days by default. The 2 GB default size limit and the retention are configurable.
+- **Sync history window.** Open **Host devices → Sync history** to see a device →
+  date timeline. A date expands its changed/created/deleted files; a file shows its
+  old version(s), including separate PC/device versions when they differed.
+- **Restore whole file or selected fragment.** Select old text in the history
+  window (like copying) and use **Restore to device** or **Restore to PC** to bring
+  back only that fragment. Without a selection, the whole file is restored.
+  Fragment restore replaces the corresponding changed block and leaves unrelated
+  current text intact. Binary files are restored whole only.
+- **Queued restore to a device.** The restore task is stored on the host and
+  survives a restart. A connected device receives it while Obsidian is open and
+  active; an offline device receives it later. The current version is saved to
+  history before it is overwritten. The device window shows restore status/errors.
+- **Individual device keys.** The QR/pairing code is only used once, to exchange it
+  at `POST /api/pair` for a per-device key bound to the device id and host id.
+  Existing paired devices migrate automatically on first contact.
+- **Revoke devices.** **Remove** on the host deletes the device from the list,
+  revokes its key immediately and blocks its id from pairing again. **Allow again**
+  on the host and a fresh QR import are required to reconnect; the old key stays
+  revoked. Other devices keep working.
+- **History settings and management.** Host-only retention/size fields, history
+  usage summary, **Clear all history**, **Clear history of this device**.
+- **Tests.** Node tests for fragment restore, retention, size cap, deduplication,
+  persistence, restore task lifecycle; HTTP integration smoke test for pairing,
+  per-device keys, revocation, old-version capture and restore acknowledgements.
+
+### Changed
+
+- **Breaking for 2.0 clients:** a 2.1 host accepts per-device keys for data APIs;
+  the old shared token only works as the pairing code at `POST /api/pair`. Update
+  every device to 2.1.0. Version 2.0.0 still works when both sides stay on 2.0.0.
+- Host-only administration is no longer callable by a client over HTTP
+  (`/api/hub/sync` is rejected from clients).
+- **Host devices** settings group replaces the old hub wording. The hub sync
+  controls now also cover queued restores.
+- **Allow host commands (sync and restore)** replaces the old toggle label. It is
+  still per device and works the same way for polling.
+- History API: `POST /api/history/blob`, `GET /api/history/blob`, and
+  `POST /api/history/record`; `POST /api/hub/commands/ack` accepts `applied` for
+  restore tasks. `/api/sync/diff` returns a `syncRunId`.
+
+### Security / privacy
+
+- At most one active host per paired set; the host role is desktop-only.
+- Pairing code and issued keys are still stored in plain text in plugin data; LAN
+  traffic is still HTTP without TLS. See the README for the updated security model.
+- The host keeps old copies of changed files for all paired devices for the
+  retention period. History is excluded from vault sync.
+
+### Fixed
+
+- The status bar and sync entry points no longer treat a host as a client.
+- Restore with an unchanged target is a safe no-op and is reported instead of
+  corrupting or duplicating content.
+
 ## 2.0.0 — 2026-12-08
 
 ### Added

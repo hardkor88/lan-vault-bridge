@@ -11,6 +11,8 @@ import {
 	copyText,
 	detectLocalAddresses,
 	errorMessage,
+	formatBytes,
+	formatTimestamp,
 	isValidPort,
 	parseConnectionPayload,
 	randomHex,
@@ -47,6 +49,16 @@ export class LanSyncSettingTab extends PluginSettingTab {
 							placeholder: t('Windows desktop', 'Windows-ПК'),
 						},
 					},
+					...(Platform.isDesktop
+						? [{
+								name: t('Host', 'Хост'),
+								desc: t(
+									'This device is the single host: it stores the shared history, owns the device list and can revoke devices. Turning it off stops the server and turns this desktop into a client. The phone cannot be a host.',
+									'Это устройство — единственный хост: хранит общую историю, ведёт список устройств и может отзывать доступ. Выключение останавливает сервер и превращает ПК в клиента. Телефон хостом быть не может.',
+								),
+								control: { type: 'toggle' as const, key: 'hostMode' },
+							}]
+						: []),
 					{
 						name: t('Interface language', 'Язык интерфейса'),
 						desc: t(
@@ -59,23 +71,15 @@ export class LanSyncSettingTab extends PluginSettingTab {
 			},
 		];
 
-		if (Platform.isDesktop) {
+		if (Platform.isDesktop && this.plugin.settings.hostMode) {
 			items.push({
 				type: 'group',
-				heading: t('Server on this desktop', 'Сервер на этом ПК'),
+				heading: t('Host server on this desktop', 'Сервер хоста на этом ПК'),
 				items: [
 					{
 						name: t('Server status', 'Состояние сервера'),
 						desc: this.serverStatusText(),
 						render: (setting) => this.renderServerStatus(setting),
-					},
-					{
-						name: t('Start server when Obsidian launches', 'Запускать сервер при старте Obsidian'),
-						desc: t(
-							'The server listens on 0.0.0.0 and is reachable by other devices on the same network.',
-							'Сервер слушает 0.0.0.0 и доступен другим устройствам в этой же сети.',
-						),
-						control: { type: 'toggle' as const, key: 'serverEnabled' },
 					},
 					{
 						name: t('Server port', 'Порт сервера'),
@@ -101,18 +105,18 @@ export class LanSyncSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: t('Authorization token', 'Токен авторизации'),
+						name: t('Pairing code', 'Код сопряжения'),
 						desc: t(
-							'32 hex characters. Shared secret for the Authorization: Bearer header. Stored in the plugin data.json.',
-							'32 hex-символа. Общий секрет для заголовка Authorization: Bearer. Хранится в data.json плагина.',
+							'32 hex characters in the QR code. It is only used to pair a new device; after pairing the device receives its own key. Stored in the plugin data.json.',
+							'32 hex-символа в QR-коде. Нужен только для спаривания нового устройства; после сопряжения устройство получает собственный ключ. Хранится в data.json плагина.',
 						),
 						control: { type: 'text' as const, key: 'authToken' },
 					},
 					{
-						name: t('Token actions', 'Действия с токеном'),
+						name: t('Pairing code actions', 'Действия с кодом сопряжения'),
 						desc: t(
-							'Copy or regenerate the token. Regenerating disconnects existing phones.',
-							'Скопировать или перегенерировать токен. После перегенерации телефоны нужно переподключить.',
+							'Copy or regenerate the pairing code. Existing devices keep their individual keys; new devices will need the new QR code.',
+							'Скопировать или перегенерировать код сопряжения. Уже подключённые устройства сохраняют свои ключи; новым устройствам понадобится новый QR-код.',
 						),
 						render: (setting) => this.renderTokenActions(setting),
 					},
@@ -121,7 +125,7 @@ export class LanSyncSettingTab extends PluginSettingTab {
 
 			items.push({
 				type: 'group',
-				heading: t('Hub devices', 'Устройства хаба'),
+				heading: t('Host devices', 'Устройства хоста'),
 				items: [
 					{
 						name: t('Connected devices', 'Подключённые устройства'),
@@ -130,12 +134,12 @@ export class LanSyncSettingTab extends PluginSettingTab {
 					},
 					{
 						name: t(
-							'Allow the hub to start sync',
-							'Разрешить хабу запускать синхронизацию',
+							'Allow host commands (sync and restore)',
+							'Разрешить команды хоста (синхронизация и восстановление)',
 						),
 						desc: t(
-							'The hub can queue a sync for connected devices. Devices check in about every 10 seconds while Obsidian is open, then run their usual review window. Turn this off to forbid remote-started sync.',
-							'Хаб может поставить синхронизацию в очередь для подключённых устройств. Устройства выходят на связь примерно раз в 10 секунд, пока Obsidian открыт, и открывают своё обычное окно проверки. Выключите, чтобы запретить запуск синхронизации с хаба.',
+							'Connected devices check in about every 10 seconds while Obsidian is open. The host can queue a sync (the device opens its usual review window) or put a restore from history in the queue. Turn this off to stop all host commands on connected devices.',
+							'Подключённые устройства выходят на связь примерно раз в 10 секунд, пока Obsidian открыт. Хост может поставить синхронизацию в очередь (устройство откроет обычное окно проверки) или отложенное восстановление из истории. Выключите, чтобы запретить все команды хоста подключённым устройствам.',
 						),
 						control: { type: 'toggle' as const, key: 'hubSyncEnabled' },
 					},
@@ -158,6 +162,7 @@ export class LanSyncSettingTab extends PluginSettingTab {
 			});
 		}
 
+		if (!this.plugin.settings.hostMode) {
 		items.push({
 			type: 'group',
 			heading: Platform.isMobile
@@ -208,10 +213,10 @@ export class LanSyncSettingTab extends PluginSettingTab {
 					},
 				},
 				{
-					name: t('Auth token', 'Токен'),
+					name: t('Device key', 'Ключ устройства'),
 					desc: t(
-						'Token from the desktop (32 hex characters).',
-						'Токен с ПК (32 hex-символа).',
+						'Issued automatically by the host after the QR/code import. It is individual to this device and is revoked when the host removes the device.',
+						'Автоматически выдаётся хостом после импорта QR/кода. Он индивидуальный для этого устройства и отзывается, когда хост удаляет устройство.',
 					),
 					control: { type: 'text' as const, key: 'clientToken' },
 				},
@@ -233,20 +238,21 @@ export class LanSyncSettingTab extends PluginSettingTab {
 				},
 			],
 		});
+		}
 
-		if (Platform.isMobile) {
+		if (!this.plugin.settings.hostMode) {
 			items.push({
 				type: 'group',
-				heading: t('Requests from the hub', 'Запросы от хаба'),
+				heading: t('Commands from the host', 'Команды хоста'),
 				items: [
 					{
 						name: t(
-							'Allow the hub to start sync',
-							'Разрешить хабу запускать синхронизацию',
+							'Allow the host to start sync and restore',
+							'Разрешить хосту запускать синхронизацию и восстановление',
 						),
 						desc: t(
-							'This device checks the hub about every 10 seconds and starts the usual sync review when the hub asks. Works while Obsidian is open. Turn it off to stop polling and ignore hub requests.',
-							'Устройство опрашивает хаб примерно раз в 10 секунд и открывает обычное окно проверки, когда хаб попросит. Работает, пока Obsidian открыт. Выключите, чтобы не опрашивать хаб и игнорировать его запросы.',
+							'While Obsidian is open and active, this device checks the host about every 10 seconds: it opens the usual sync review when asked and applies queued restores from history. Turn it off to stop polling and ignore host commands.',
+							'Пока Obsidian открыт и активен, устройство примерно раз в 10 секунд опрашивает хост: открывает обычное окно проверки по запросу и выполняет отложенные восстановления из истории. Выключите, чтобы не опрашивать хост и игнорировать его команды.',
 						),
 						control: { type: 'toggle' as const, key: 'hubSyncEnabled' },
 					},
@@ -345,6 +351,60 @@ export class LanSyncSettingTab extends PluginSettingTab {
 			],
 		});
 
+		if (Platform.isDesktop && this.plugin.settings.hostMode) {
+			items.push({
+				type: 'group',
+				heading: t('History on the host', 'История на хосте'),
+				items: [
+					{
+						name: t('Keep history for, days', 'Хранить историю, дней'),
+						desc: t(
+							'Versions older than this are deleted automatically. Default: 7 days.',
+							'Версии старше этого срока удаляются автоматически. По умолчанию: 7 дней.',
+						),
+						control: {
+							type: 'number' as const,
+							key: 'historyRetentionDays',
+							min: 1,
+							max: 365,
+							step: 1,
+							validate: (value: number) => {
+								if (!Number.isInteger(value) || value < 1 || value > 365) {
+									return t('Enter a whole number between 1 and 365.', 'Укажите целое число от 1 до 365.');
+								}
+								return undefined;
+							},
+						},
+					},
+					{
+						name: t('History size limit, MB', 'Лимит истории, МБ'),
+						desc: t(
+							'Unique versions of all devices share this limit. When it is exceeded, the oldest sync records are removed first. Default: 2048 MB.',
+							'Уникальные версии всех устройств делят этот лимит. При превышении первыми удаляются самые старые записи синхронизаций. По умолчанию: 2048 МБ.',
+						),
+						control: {
+							type: 'number' as const,
+							key: 'historyMaxMb',
+							min: 16,
+							max: 102400,
+							step: 16,
+							validate: (value: number) => {
+								if (!Number.isFinite(value) || value < 16 || value > 102400) {
+									return t('Enter a value between 16 and 102400 MB.', 'Укажите значение от 16 до 102400 МБ.');
+								}
+								return undefined;
+							},
+						},
+					},
+					{
+						name: t('Stored history', 'Сохранённая история'),
+						desc: this.historySummaryText(),
+						render: (setting) => this.renderHistoryActions(setting),
+					},
+				],
+			});
+		}
+
 		items.push({
 			type: 'group',
 			heading: t('Advanced', 'Дополнительно'),
@@ -411,12 +471,74 @@ export class LanSyncSettingTab extends PluginSettingTab {
 				}
 				break;
 			}
-			case 'serverEnabled': {
-				settings.serverEnabled = Boolean(value);
+			case 'hostMode': {
+				if (!Platform.isDesktop) {
+					this.update();
+					return;
+				}
+				const wantHost = Boolean(value);
+				if (wantHost === settings.hostMode) {
+					return;
+				}
+				if (wantHost) {
+					if (settings.clientHost || settings.clientToken || settings.pairingCode || settings.hostId) {
+						const confirmed = await confirmAction(this.app, {
+							title: t('Make this device the host?', 'Сделать это устройство хостом?'),
+							message: t(
+								'This device is currently connected to another host as a client. It will forget that connection, become the only host for its own devices and will not sync as a client. Its local history files stay on disk.',
+								'Сейчас это устройство подключено к другому хосту как клиент. Оно забудет это подключение, станет единственным хостом для своих устройств и перестанет синхронизироваться как клиент. Локальные файлы истории на диске сохранятся.',
+							),
+							confirmText: t('Make host', 'Сделать хостом'),
+							destructive: true,
+						});
+						if (!confirmed) {
+							this.update();
+							return;
+						}
+						settings.clientHost = '';
+						settings.clientToken = '';
+						settings.pairingCode = '';
+						settings.hostId = '';
+					}
+					settings.hostMode = true;
+					settings.serverEnabled = true;
+				} else {
+					const confirmed = await confirmAction(this.app, {
+						title: t('Turn off host mode?', 'Выключить режим хоста?'),
+						message: t(
+							'The host server and device list will stop. History files remain on this PC but will be unavailable until host mode is enabled again. This device will become a client; configure it to connect to the host.',
+							'Сервер хоста и список устройств перестанут работать. Файлы истории останутся на этом ПК, но будут недоступны, пока режим хоста снова не включат. Устройство станет клиентом — настройте подключение к хосту.',
+						),
+						confirmText: t('Turn off host', 'Выключить хоста'),
+						destructive: true,
+					});
+					if (!confirmed) {
+						this.update();
+						return;
+					}
+					settings.hostMode = false;
+					settings.serverEnabled = false;
+				}
 				await this.plugin.saveSettings();
 				await this.plugin.restartServer();
 				this.update();
 				return;
+			}
+			case 'historyRetentionDays': {
+				const days = Number(value);
+				if (!Number.isInteger(days) || days < 1 || days > 365) {
+					return;
+				}
+				settings.historyRetentionDays = days;
+				break;
+			}
+			case 'historyMaxMb': {
+				const megabytes = Number(value);
+				if (!Number.isFinite(megabytes) || megabytes < 16 || megabytes > 102400) {
+					return;
+				}
+				settings.historyMaxMb = Math.round(megabytes);
+				break;
 			}
 			case 'serverPort': {
 				const port = Number(value);
@@ -496,6 +618,10 @@ export class LanSyncSettingTab extends PluginSettingTab {
 			this.plugin.scheduleServerRestart();
 			void this.updateQr();
 		}
+		if (key === 'historyRetentionDays' || key === 'historyMaxMb') {
+			await this.plugin.pruneHistory();
+			this.update();
+		}
 	}
 
 	private renderLanguage(setting: Setting): void {
@@ -535,23 +661,23 @@ export class LanSyncSettingTab extends PluginSettingTab {
 
 	private renderTokenActions(setting: Setting): void {
 		setting
-			.setName(t('Token actions', 'Действия с токеном'))
+			.setName(t('Pairing code actions', 'Действия с кодом сопряжения'))
 			.setDesc(
 				t(
-					'Copy or regenerate the token. Regenerating disconnects existing phones.',
-					'Скопировать или перегенерировать токен. После перегенерации телефоны нужно переподключить.',
+					'Copy or regenerate the pairing code. Existing devices keep their individual keys; new devices will need the new QR code.',
+					'Скопировать или перегенерировать код сопряжения. Уже подключённые устройства сохраняют свои ключи; новым устройствам понадобится новый QR-код.',
 				),
 			)
 			.addExtraButton((button) => {
 				button
 					.setIcon('copy')
-					.setTooltip(t('Copy token', 'Скопировать токен'))
+					.setTooltip(t('Copy pairing code', 'Скопировать код сопряжения'))
 					.onClick(async () => {
 						const copied = await copyText(this.plugin.settings.authToken);
 						new Notice(
 							copied
-								? t('Token copied.', 'Токен скопирован.')
-								: t('Could not copy the token.', 'Не удалось скопировать токен.'),
+								? t('Pairing code copied.', 'Код сопряжения скопирован.')
+								: t('Could not copy the pairing code.', 'Не удалось скопировать код сопряжения.'),
 						);
 					});
 			})
@@ -566,8 +692,8 @@ export class LanSyncSettingTab extends PluginSettingTab {
 						this.update();
 						new Notice(
 							t(
-								'A new token was generated. Reconnect the phone.',
-								'Создан новый токен. Переподключите телефон заново.',
+								'A new pairing code was generated. Existing devices keep working; use the new QR for new devices.',
+								'Создан новый код сопряжения. Подключённые устройства продолжат работать; для новых используйте новый QR.',
 							),
 						);
 					});
@@ -698,10 +824,15 @@ export class LanSyncSettingTab extends PluginSettingTab {
 							const parsed = parseConnectionPayload(this.importValue);
 							this.plugin.settings.clientHost = parsed.ip;
 							this.plugin.settings.clientPort = parsed.port;
-							this.plugin.settings.clientToken = parsed.token;
+							this.plugin.settings.pairingCode = parsed.token;
+							this.plugin.settings.clientToken = '';
+							this.plugin.settings.hostId = '';
 							await this.plugin.saveSettings();
 							new Notice(
-								t('Connection settings saved.', 'Параметры подключения сохранены.'),
+								t(
+									'Connection saved. The device will receive its individual key on the first contact with the host.',
+									'Подключение сохранено. Устройство получит индивидуальный ключ при первом обращении к хосту.',
+								),
 							);
 							this.update();
 						} catch (error) {
@@ -795,6 +926,13 @@ export class LanSyncSettingTab extends PluginSettingTab {
 			})
 			.addButton((button) => {
 				button
+					.setButtonText(t('Sync history', 'История синхронизаций'))
+					.onClick(() => {
+						this.plugin.openHistory();
+					});
+			})
+			.addButton((button) => {
+				button
 					.setButtonText(t('Sync all', 'Синхронизировать все'))
 					.setCta()
 					.setDisabled(!enabled)
@@ -815,6 +953,64 @@ export class LanSyncSettingTab extends PluginSettingTab {
 							.filter((view) => view.online)
 							.map((view) => view.device.id);
 						void this.plugin.triggerHubSync(online);
+					});
+			});
+	}
+
+	private historySummaryText(): string {
+		const stats = this.plugin.getHistoryStats();
+		if (stats.runCount === 0) {
+			return t(
+				'History is empty. After a sync the host keeps the previous versions of changed files for {days} days.',
+				'История пуста. После синхронизации хост хранит прежние версии изменённых файлов {days} дн.',
+				{ days: this.plugin.settings.historyRetentionDays },
+			);
+		}
+		return t(
+			'Syncs: {runs} · files: {changes} · devices: {devices} · stored: {size} · period: {oldest} — {newest}',
+			'Синхронизаций: {runs} · файлов: {changes} · устройств: {devices} · занято: {size} · период: {oldest} — {newest}',
+			{
+				runs: stats.runCount,
+				changes: stats.changeCount,
+				devices: stats.deviceCount,
+				size: formatBytes(stats.totalBytes),
+				oldest: formatTimestamp(stats.oldestAt),
+				newest: formatTimestamp(stats.newestAt),
+			},
+		);
+	}
+
+	private renderHistoryActions(setting: Setting): void {
+		setting
+			.setName(t('Stored history', 'Сохранённая история'))
+			.setDesc(this.historySummaryText())
+			.addButton((button) => {
+				button
+					.setButtonText(t('Open history', 'Открыть историю'))
+					.onClick(() => {
+						this.plugin.openHistory();
+					});
+			})
+			.addButton((button) => {
+				button
+					.setButtonText(t('Clear all history', 'Очистить всю историю'))
+					.setDestructive()
+					.onClick(async () => {
+						const confirmed = await confirmAction(this.app, {
+							title: t('Clear all history?', 'Очистить всю историю?'),
+							message: t(
+								'All saved versions for all devices will be deleted from the host. Current files will not change. Pending restores for devices will also be cancelled.',
+								'Все сохранённые версии всех устройств будут удалены с хоста. Текущие файлы не изменятся. Ожидающие восстановления для устройств тоже будут отменены.',
+							),
+							confirmText: t('Clear all', 'Очистить всё'),
+							destructive: true,
+						});
+						if (!confirmed) {
+							return;
+						}
+						await this.plugin.clearAllHistory();
+						new Notice(t('History cleared.', 'История очищена.'));
+						this.update();
 					});
 			});
 	}
@@ -863,16 +1059,16 @@ export class LanSyncSettingTab extends PluginSettingTab {
 		desc.empty();
 		desc.createEl('p', {
 			text: t(
-				'LAN Vault Bridge v{version}. Protocol: HTTP + Bearer token, SHA-256 comparison, tombstone protection.',
-				'LAN Vault Bridge v{version}. Протокол: HTTP + Bearer-токен, сравнение по SHA-256, tombstone-защита.',
+				'LAN Vault Bridge v{version}. Protocol: HTTP + pairing code and per-device keys, SHA-256 comparison, tombstone protection, host history.',
+				'LAN Vault Bridge v{version}. Протокол: HTTP + код сопряжения и индивидуальные ключи, сравнение по SHA-256, tombstone-защита, история на хосте.',
 				{ version: this.plugin.manifest.version },
 			),
 		});
 		desc.createEl('p', {
 			cls: 'lan-sync-hint',
 			text: t(
-				'Security: traffic is not encrypted (HTTP). Use a trusted home network or a VPN (Tailscale/ZeroTier). The token is stored in plain text in the plugin data.json.',
-				'Безопасность: трафик не шифруется (HTTP). Используйте доверенную домашнюю сеть или VPN (Tailscale/ZeroTier). Токен хранится в data.json плагина в открытом виде.',
+				'Security: traffic is not encrypted (HTTP). Use a trusted home network or a VPN (Tailscale/ZeroTier). The pairing code and issued device keys are stored in plain text in plugin data (data.json / devices.json).',
+				'Безопасность: трафик не шифруется (HTTP). Используйте доверенную домашнюю сеть или VPN (Tailscale/ZeroTier). Код сопряжения и выданные ключи устройств хранятся в данных плагина (data.json / devices.json) в открытом виде.',
 			),
 		});
 		desc.createEl('p', {
@@ -927,8 +1123,8 @@ export class LanSyncSettingTab extends PluginSettingTab {
 
 	private serverStatusText(): string {
 		const settings: LanSyncSettings = this.plugin.settings;
-		if (!settings.serverEnabled) {
-			return t('Server is disabled in settings.', 'Сервер выключен в настройках.');
+		if (!settings.hostMode) {
+			return t('Host mode is disabled in settings.', 'Режим хоста выключен в настройках.');
 		}
 		const server = this.plugin.server;
 		if (server?.isRunning) {

@@ -1,7 +1,7 @@
 import type { App } from 'obsidian';
-import type { KnownDevicesFile, PairedDevice } from './types';
+import type { BlockedDevice, KnownDevicesFile, PairedDevice } from './types';
 import { DEVICES_SCHEMA_VERSION } from './types';
-import { normalizeVaultPath, parentFolder } from './utils';
+import { normalizeVaultPath, parentFolder, randomHex, safeEqual } from './utils';
 import { t } from './i18n';
 import { debugLog, errorLog, warnLog } from './logger';
 
@@ -76,6 +76,8 @@ function copyDevice(device: PairedDevice): PairedDevice {
 export class DeviceRegistry {
 	private readonly host: DeviceRegistryHost;
 	private readonly devices = new Map<string, PairedDevice>();
+	private readonly tokens = new Map<string, string>();
+	private readonly blocked = new Map<string, BlockedDevice>();
 	private loaded = false;
 	private saveTimer: number | null = null;
 	private saveChain: Promise<void> = Promise.resolve();
@@ -120,6 +122,26 @@ export class DeviceRegistry {
 							this.devices.set(device.id, device);
 						}
 					}
+					if (record.tokens && typeof record.tokens === 'object' && !Array.isArray(record.tokens)) {
+						for (const [id, token] of Object.entries(record.tokens)) {
+							if (this.devices.has(id) && typeof token === 'string' && token.length >= 32) {
+								this.tokens.set(id, token);
+							}
+						}
+					}
+					for (const item of Array.isArray(record.blockedDevices) ? record.blockedDevices : []) {
+						if (!item || typeof item !== 'object') {
+							continue;
+						}
+						const blocked = item as Partial<BlockedDevice>;
+						if (typeof blocked.id === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(blocked.id)) {
+							this.blocked.set(blocked.id, {
+								id: blocked.id,
+								name: typeof blocked.name === 'string' ? blocked.name.slice(0, 120) : '',
+								blockedAt: typeof blocked.blockedAt === 'number' ? blocked.blockedAt : 0,
+							});
+						}
+					}
 				}
 			}
 		} catch (error) {
@@ -132,6 +154,8 @@ export class DeviceRegistry {
 		const payload: KnownDevicesFile = {
 			schemaVersion: DEVICES_SCHEMA_VERSION,
 			devices: this.list(),
+			tokens: Object.fromEntries(this.tokens),
+			blockedDevices: Array.from(this.blocked.values()),
 		};
 		const json = JSON.stringify(payload, null, 2);
 		const path = this.getPath();
@@ -179,6 +203,72 @@ export class DeviceRegistry {
 	get(id: string): PairedDevice | undefined {
 		const device = this.devices.get(id);
 		return device ? copyDevice(device) : undefined;
+	}
+
+	/** Ищет устройство по индивидуальному ключу из Authorization: Bearer. */
+	findByToken(token: string): PairedDevice | undefined {
+		if (!token) {
+			return undefined;
+		}
+		for (const [id, candidate] of this.tokens) {
+			if (safeEqual(token, candidate)) {
+				const device = this.devices.get(id);
+				return device ? copyDevice(device) : undefined;
+			}
+		}
+		return undefined;
+	}
+
+	isBlocked(id: string): boolean {
+		return this.blocked.has(id);
+	}
+
+	blockedDevices(): BlockedDevice[] {
+		return Array.from(this.blocked.values()).map((item) => ({ ...item }));
+	}
+
+	/**
+	 * Спаривает устройство и выдаёт ему отдельный ключ. Повторное сопряжение
+	 * под тем же id заменяет старый ключ. Заблокированное устройство не пускаем.
+	 */
+	async issueCredential(input: DeviceTouch): Promise<{ device: PairedDevice; token: string } | null> {
+		const id = input.id.trim();
+		if (!id || id.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(id) || this.blocked.has(id)) {
+			return null;
+		}
+		const touched = this.touch(input);
+		if (!touched) {
+			return null;
+		}
+		const token = randomHex(24);
+		this.tokens.set(id, token);
+		await this.saveNow();
+		return { device: touched, token };
+	}
+
+	/**
+	 * Удаляет устройство из активного списка, отзывает его ключ и запоминает
+	 * запрет на повторное сопряжение под тем же id.
+	 */
+	async revoke(id: string): Promise<boolean> {
+		const device = this.devices.get(id);
+		if (!device) {
+			return false;
+		}
+		this.blocked.set(id, { id, name: device.name, blockedAt: Date.now() });
+		this.devices.delete(id);
+		this.tokens.delete(id);
+		await this.saveNow();
+		return true;
+	}
+
+	/** Снимает запрет: устройство сможет заново спариться по новому QR-коду. */
+	async unblock(id: string): Promise<boolean> {
+		const removed = this.blocked.delete(id);
+		if (removed) {
+			await this.saveNow();
+		}
+		return removed;
 	}
 
 	get size(): number {
@@ -252,6 +342,7 @@ export class DeviceRegistry {
 
 	remove(id: string): boolean {
 		const removed = this.devices.delete(id);
+		this.tokens.delete(id);
 		if (removed) {
 			this.scheduleSave();
 		}
@@ -267,7 +358,9 @@ export class DeviceRegistry {
 		);
 		const excess = this.devices.size - MAX_DEVICES;
 		for (let index = 0; index < excess; index += 1) {
-			this.devices.delete(ordered[index].id);
+			const removedId = ordered[index].id;
+			this.devices.delete(removedId);
+			this.tokens.delete(removedId);
 		}
 	}
 

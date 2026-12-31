@@ -8,6 +8,7 @@ import type {
 	HubCommandNotice,
 	LanSyncSettings,
 	PingResponse,
+	RestoreInstruction,
 	SyncDiff,
 	VaultManifest,
 } from './types';
@@ -46,10 +47,17 @@ interface SendOptions {
 export class SyncClient {
 	private readonly getSettings: () => LanSyncSettings;
 	private readonly getVersion: () => string;
+	private readonly saveSettings: () => Promise<void>;
+	private pairingPromise: Promise<void> | null = null;
 
-	constructor(getSettings: () => LanSyncSettings, getVersion: () => string = () => '') {
+	constructor(
+		getSettings: () => LanSyncSettings,
+		getVersion: () => string = () => '',
+		saveSettings: () => Promise<void> = async () => undefined,
+	) {
 		this.getSettings = getSettings;
 		this.getVersion = getVersion;
+		this.saveSettings = saveSettings;
 	}
 
 	get baseUrl(): string {
@@ -60,7 +68,7 @@ export class SyncClient {
 		const response = await this.send({
 			url: `${this.baseUrl}/api/ping`,
 			method: 'GET',
-			headers: this.authHeaders(),
+			headers: await this.authHeaders(),
 			timeoutMs: Math.min(this.getSettings().requestTimeoutMs, 15000),
 		});
 		const payload = response.json as Partial<PingResponse> | null;
@@ -84,7 +92,7 @@ export class SyncClient {
 		const response = await this.send({
 			url: `${this.baseUrl}/api/sync/diff`,
 			method: 'POST',
-			headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+			headers: await this.authHeaders({ 'Content-Type': 'application/json' }),
 			body: JSON.stringify(manifest),
 			contentType: 'application/json',
 			// Первый reconcile на ПК может хешировать всё хранилище.
@@ -108,6 +116,7 @@ export class SyncClient {
 			serverDeviceName: typeof payload.serverDeviceName === 'string'
 				? payload.serverDeviceName
 				: t('Desktop', 'ПК'),
+			syncRunId: typeof payload.syncRunId === 'string' ? payload.syncRunId : '',
 			fileConflicts: payload.fileConflicts,
 			contentDiffs: payload.contentDiffs,
 		};
@@ -118,7 +127,7 @@ export class SyncClient {
 		const response = await this.send({
 			url: `${this.baseUrl}/api/file?path=${encodeURIComponent(path)}`,
 			method: 'GET',
-			headers: this.authHeaders(),
+			headers: await this.authHeaders(),
 			timeoutMs: Math.max(settings.requestTimeoutMs, 120000),
 		});
 		const data = response.arrayBuffer;
@@ -149,15 +158,24 @@ export class SyncClient {
 		};
 	}
 
-	async uploadFile(path: string, data: ArrayBuffer, deviceName: string): Promise<FileMetadata> {
+	async uploadFile(
+		path: string,
+		data: ArrayBuffer,
+		deviceName: string,
+		runId?: string | null,
+	): Promise<FileMetadata> {
 		const settings = this.getSettings();
+		const extra: Record<string, string> = {
+			'X-Device-Id': settings.deviceId,
+			'X-Device-Name': encodeURIComponent(deviceName),
+		};
+		if (runId) {
+			extra['X-Sync-Run-Id'] = runId;
+		}
 		const response = await this.send({
 			url: `${this.baseUrl}/api/file?path=${encodeURIComponent(path)}`,
 			method: 'POST',
-			headers: this.authHeaders({
-				'X-Device-Id': settings.deviceId,
-				'X-Device-Name': encodeURIComponent(deviceName),
-			}),
+			headers: await this.authHeaders(extra),
 			body: data,
 			contentType: 'application/octet-stream',
 			timeoutMs: Math.max(settings.requestTimeoutMs, 180000),
@@ -165,17 +183,27 @@ export class SyncClient {
 		return this.parseMetadata(response, path);
 	}
 
-	async tombstoneFile(path: string, deviceName: string): Promise<FileMetadata | null> {
+	async tombstoneFile(
+		path: string,
+		deviceName: string,
+		runId?: string | null,
+		deviceBeforeSha?: string | null,
+	): Promise<FileMetadata | null> {
 		const settings = this.getSettings();
+		const body: Record<string, unknown> = { path };
+		if (runId) {
+			body.historyRunId = runId;
+			body.historyDeviceBeforeSha = deviceBeforeSha ?? null;
+		}
 		const response = await this.send({
 			url: `${this.baseUrl}/api/file/tombstone`,
 			method: 'POST',
-			headers: this.authHeaders({
+			headers: await this.authHeaders({
 				'Content-Type': 'application/json',
 				'X-Device-Id': settings.deviceId,
 				'X-Device-Name': encodeURIComponent(deviceName),
 			}),
-			body: JSON.stringify({ path }),
+			body: JSON.stringify(body),
 			contentType: 'application/json',
 			timeoutMs: this.getSettings().requestTimeoutMs,
 		});
@@ -194,7 +222,7 @@ export class SyncClient {
 		const response = await this.send({
 			url: `${this.baseUrl}/api/hub/commands?deviceId=${encodeURIComponent(deviceId)}`,
 			method: 'GET',
-			headers: this.authHeaders(),
+			headers: await this.authHeaders(),
 			timeoutMs: Math.min(this.getSettings().requestTimeoutMs, 15000),
 		});
 		const payload = response.json as { command?: unknown } | null;
@@ -203,15 +231,26 @@ export class SyncClient {
 			return null;
 		}
 		const record = raw as Record<string, unknown>;
-		if (typeof record.id !== 'string' || !record.id || record.type !== 'sync') {
+		if (typeof record.id !== 'string' || !record.id) {
 			return null;
 		}
-		return {
+		const notice: HubCommandNotice = {
 			id: record.id,
 			type: 'sync',
 			createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
 			hubName: typeof record.hubName === 'string' ? record.hubName : t('Desktop', 'ПК'),
 		};
+		if (record.type === 'restore') {
+			const restore = this.parseRestoreInstruction(record.restore);
+			if (!restore) {
+				return null;
+			}
+			notice.type = 'restore';
+			notice.restore = restore;
+		} else if (record.type !== 'sync') {
+			return null;
+		}
+		return notice;
 	}
 
 	/** Подтверждает хабу, что команда принята, выполнена или завершилась ошибкой. */
@@ -219,16 +258,177 @@ export class SyncClient {
 		id: string,
 		status: HubCommandAckStatus,
 		message?: string,
+		result?: { beforeSha: string | null; afterSha: string },
 	): Promise<void> {
-		const body = message ? { id, status, message } : { id, status };
+		const body: Record<string, unknown> = { id, status };
+		if (message) {
+			body.message = message;
+		}
+		if (result) {
+			body.beforeSha = result.beforeSha;
+			body.afterSha = result.afterSha;
+		}
 		await this.send({
 			url: `${this.baseUrl}/api/hub/commands/ack`,
 			method: 'POST',
-			headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+			headers: await this.authHeaders({ 'Content-Type': 'application/json' }),
 			body: JSON.stringify(body),
 			contentType: 'application/json',
 			timeoutMs: Math.min(this.getSettings().requestTimeoutMs, 15000),
 		});
+	}
+
+	/** Загружает байты старой версии в хранилище истории хоста. */
+	async uploadHistoryBlob(data: ArrayBuffer): Promise<string> {
+		const response = await this.send({
+			url: `${this.baseUrl}/api/history/blob`,
+			method: 'POST',
+			headers: await this.authHeaders(),
+			body: data,
+			contentType: 'application/octet-stream',
+			timeoutMs: Math.max(this.getSettings().requestTimeoutMs, 180000),
+		});
+		const payload = response.json as { sha256?: unknown } | null;
+		if (!payload || typeof payload.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(payload.sha256)) {
+			throw new SyncClientError(
+				t(
+					'The host did not return the checksum of the saved history version.',
+					'Хост не вернул контрольную сумму сохранённой версии истории.',
+				),
+			);
+		}
+		return payload.sha256;
+	}
+
+	/** Скачивает версию из истории хоста (например, для отложенного восстановления). */
+	async downloadHistoryBlob(sha256: string): Promise<ArrayBuffer> {
+		const response = await this.send({
+			url: `${this.baseUrl}/api/history/blob?sha256=${encodeURIComponent(sha256)}`,
+			method: 'GET',
+			headers: await this.authHeaders(),
+			timeoutMs: Math.max(this.getSettings().requestTimeoutMs, 180000),
+		});
+		const data = response.arrayBuffer;
+		const actual = await sha256Hex(data);
+		if (actual !== sha256) {
+			throw new SyncClientError(
+				t(
+					'History version checksum mismatch: the data was corrupted in transit.',
+					'Контрольная сумма версии истории не совпала: данные повреждены при передаче.',
+				),
+				undefined,
+				'sha_mismatch',
+			);
+		}
+		return data;
+	}
+
+	/** Сообщает хосту, что скачанный файл заменён на устройстве (для истории). */
+	async recordDownloadHistory(
+		runId: string,
+		path: string,
+		deviceBefore: string | null,
+		deviceAfter: string,
+	): Promise<void> {
+		await this.send({
+			url: `${this.baseUrl}/api/history/record`,
+			method: 'POST',
+			headers: await this.authHeaders({ 'Content-Type': 'application/json' }),
+			body: JSON.stringify({ runId, path, deviceBefore, deviceAfter }),
+			contentType: 'application/json',
+			timeoutMs: Math.min(this.getSettings().requestTimeoutMs, 15000),
+		});
+	}
+
+	private parseRestoreInstruction(raw: unknown): RestoreInstruction | null {
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+			return null;
+		}
+		const record = raw as Record<string, unknown>;
+		if (
+			typeof record.path !== 'string' || !record.path
+			|| (record.mode !== 'file' && record.mode !== 'fragment')
+			|| typeof record.sourceSha !== 'string' || !/^[a-f0-9]{64}$/.test(record.sourceSha)
+		) {
+			return null;
+		}
+		const instruction: RestoreInstruction = {
+			path: record.path,
+			mode: record.mode,
+			sourceSha: record.sourceSha,
+		};
+		if (record.mode === 'fragment') {
+			if (typeof record.start !== 'number' || typeof record.end !== 'number') {
+				return null;
+			}
+			instruction.start = record.start;
+			instruction.end = record.end;
+		}
+		return instruction;
+	}
+
+	/**
+	 * Первый контакт с хостом: общий код из QR меняется на индивидуальный ключ
+	 * устройства. После этого код сопряжения забывается и больше не хранится.
+	 */
+	async ensurePaired(): Promise<void> {
+		const settings = this.getSettings();
+		if (settings.clientToken.trim() && settings.hostId.trim()) {
+			return;
+		}
+		if (this.pairingPromise) {
+			return this.pairingPromise;
+		}
+		const code = settings.pairingCode.trim();
+		if (!code) {
+			throw new SyncClientError(
+				t(
+					'No auth token. Import the connection string from the desktop.',
+					'Не указан токен авторизации. Импортируйте строку подключения с ПК.',
+				),
+				undefined,
+				'no_token',
+			);
+		}
+		this.pairingPromise = (async () => {
+			try {
+				const response = await this.send({
+					url: `${this.baseUrl}/api/pair`,
+					method: 'POST',
+					headers: {
+						Authorization: `Bearer ${code}`,
+						'Content-Type': 'application/json',
+						...this.deviceHeaders(),
+					},
+					body: '{}',
+					contentType: 'application/json',
+					timeoutMs: Math.min(this.getSettings().requestTimeoutMs, 15000),
+				});
+				const payload = response.json as {
+					deviceToken?: unknown;
+					hostId?: unknown;
+				} | null;
+				if (
+					!payload
+					|| typeof payload.deviceToken !== 'string' || payload.deviceToken.length < 32
+					|| typeof payload.hostId !== 'string' || !payload.hostId
+				) {
+					throw new SyncClientError(
+						t(
+							'The host returned an invalid pairing response.',
+							'Хост вернул некорректный ответ на сопряжение.',
+						),
+					);
+				}
+				settings.clientToken = payload.deviceToken;
+				settings.hostId = payload.hostId;
+				settings.pairingCode = '';
+				await this.saveSettings();
+			} finally {
+				this.pairingPromise = null;
+			}
+		})();
+		return this.pairingPromise;
 	}
 
 	private parseMetadata(response: RequestUrlResponse, fallbackPath: string): FileMetadata {
@@ -254,8 +454,10 @@ export class SyncClient {
 		};
 	}
 
-	private authHeaders(extra?: Record<string, string>): Record<string, string> {
-		const token = this.getSettings().clientToken.trim();
+	private async authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
+		await this.ensurePaired();
+		const settings = this.getSettings();
+		const token = settings.clientToken.trim();
 		if (!token) {
 			throw new SyncClientError(
 				t(
@@ -266,11 +468,14 @@ export class SyncClient {
 				'no_token',
 			);
 		}
-		return {
+		const headers: Record<string, string> = {
 			Authorization: `Bearer ${token}`,
 			...this.deviceHeaders(),
-			...extra,
 		};
+		if (settings.hostId.trim()) {
+			headers['X-Host-Id'] = settings.hostId.trim();
+		}
+		return { ...headers, ...extra };
 	}
 
 	/**

@@ -58,6 +58,8 @@ export interface ContentDiff {
 export interface SyncDiff {
 	generatedAt: number;
 	serverDeviceName: string;
+	/** Идентификатор запуска на хосте: к нему привязываются снимки истории. */
+	syncRunId?: string;
 	fileConflicts: FileConflict[];
 	contentDiffs: ContentDiff[];
 }
@@ -69,7 +71,7 @@ export interface PingResponse {
 }
 
 /** Версия схемы файла devices.json (реестр устройств хаба). */
-export const DEVICES_SCHEMA_VERSION = 1;
+export const DEVICES_SCHEMA_VERSION = 2;
 
 /**
  * Устройство, которое хотя бы раз подключалось к этому хабу.
@@ -90,7 +92,19 @@ export interface PairedDevice {
 export interface KnownDevicesFile {
 	schemaVersion: number;
 	devices: PairedDevice[];
+	/** Индивидуальный ключ каждого устройства. В 2.0 здесь был только общий токен. */
+	tokens?: Record<string, string>;
+	blockedDevices?: BlockedDevice[];
 }
+
+/** Удалённое устройство остаётся заблокированным, пока хост не разрешит его снова. */
+export interface BlockedDevice {
+	id: string;
+	name: string;
+	blockedAt: number;
+}
+
+export type HubCommandType = 'sync' | 'restore';
 
 /**
  * Команда, которую хаб ставит в очередь для устройства.
@@ -103,11 +117,12 @@ export type HubCommandStatus =
 	| 'review'
 	| 'identical'
 	| 'error'
-	| 'timeout';
+	| 'timeout'
+	| 'applied';
 
 export interface HubCommand {
 	id: string;
-	type: 'sync';
+	type: HubCommandType;
 	deviceId: string;
 	deviceName: string;
 	hubName: string;
@@ -115,17 +130,19 @@ export interface HubCommand {
 	deliveredAt?: number;
 	status: HubCommandStatus;
 	message?: string;
+	restore?: RestoreInstruction;
 }
 
 /** Команда в том виде, в каком её получает клиент. */
 export interface HubCommandNotice {
 	id: string;
-	type: 'sync';
+	type: HubCommandType;
 	createdAt: number;
 	hubName: string;
+	restore?: RestoreInstruction;
 }
 
-export type HubCommandAckStatus = 'started' | 'review' | 'identical' | 'error';
+export type HubCommandAckStatus = 'started' | 'review' | 'identical' | 'error' | 'applied';
 
 export interface HubSyncRequestResult {
 	requested: number;
@@ -146,6 +163,8 @@ export interface HubDeviceView {
 	device: PairedDevice;
 	online: boolean;
 	command: HubCommand | null;
+	/** Последняя задача восстановления для этого устройства (если есть). */
+	restore?: RestoreTask | null;
 }
 
 export interface ApiErrorBody {
@@ -177,14 +196,24 @@ export interface LanSyncSettings {
 	uiLanguage: UiLanguage;
 	/** Write diagnostic messages to the developer console. */
 	debugLogging: boolean;
-	/** Запускать HTTP-сервер (имеет смысл только на desktop). */
+	/**
+	 * Это устройство — хост: только он хранит реестр устройств, общую историю и
+	 * выполняет административные действия. Одновременно в спаренной сети один хост.
+	 */
+	hostMode: boolean;
+	/** Устаревшее поле 2.0; синхронизируется с hostMode для совместимости data.json. */
 	serverEnabled: boolean;
 	serverPort: number;
-	/** 32 hex-символа, общий секрет для Bearer-авторизации. */
+	/** 32 hex-символа: код сопряжения из QR. По нему устройство получает свой ключ. */
 	authToken: string;
 	clientHost: string;
 	clientPort: number;
+	/** Индивидуальный ключ, выданный хосту при спаривании. */
 	clientToken: string;
+	/** Код из QR/буфера обмена. Используется один раз для получения clientToken. */
+	pairingCode: string;
+	/** Идентификатор хоста, к которому привязано устройство. */
+	hostId: string;
 	requestTimeoutMs: number;
 	maxFileSizeMb: number;
 	/** Number of file transfers performed in parallel (1–6). */
@@ -196,6 +225,10 @@ export interface LanSyncSettings {
 	 * На телефоне/клиенте разрешает фоновый опрос хаба и выполнение его команд.
 	 */
 	hubSyncEnabled: boolean;
+	/** Сколько дней хост хранит снимки истории. */
+	historyRetentionDays: number;
+	/** Максимальный размер уникальных снимков истории на хосте, МБ. */
+	historyMaxMb: number;
 }
 
 export const DEFAULT_SETTINGS: LanSyncSettings = {
@@ -203,18 +236,109 @@ export const DEFAULT_SETTINGS: LanSyncSettings = {
 	deviceName: '',
 	uiLanguage: 'auto',
 	debugLogging: false,
+	hostMode: false,
 	serverEnabled: true,
 	serverPort: DEFAULT_SERVER_PORT,
 	authToken: '',
 	clientHost: '',
 	clientPort: DEFAULT_SERVER_PORT,
 	clientToken: '',
+	pairingCode: '',
+	hostId: '',
 	requestTimeoutMs: 20000,
 	maxFileSizeMb: 50,
 	parallelTransfers: 4,
 	excludedFolders: [],
 	hubSyncEnabled: true,
+	historyRetentionDays: 7,
+	historyMaxMb: 2048,
 };
+
+export type HistoryAction = 'upload' | 'download' | 'delete' | 'restore';
+export type HistoryRunKind = 'sync' | 'restore';
+
+/**
+ * Изменение одного файла в рамках синхронизации или восстановления.
+ * undefined — состояние стороны неизвестно/не относится к операции;
+ * null — файла на этой стороне не было; строка — SHA-256 содержимого из HistoryStore.
+ */
+export interface HistoryChange {
+	path: string;
+	action: HistoryAction;
+	hostBefore?: string | null;
+	hostAfter?: string | null;
+	deviceBefore?: string | null;
+	deviceAfter?: string | null;
+}
+
+/** Запись таймлайна конкретного устройства. Хранится только на хосте. */
+export interface HistoryRun {
+	id: string;
+	deviceId: string;
+	deviceName: string;
+	createdAt: number;
+	kind: HistoryRunKind;
+	changes: HistoryChange[];
+}
+
+export type RestoreMode = 'file' | 'fragment';
+
+/** Что именно вернуть. SHA-256 указывает на полный старый текст/файл в хранилище хоста. */
+export interface RestoreInstruction {
+	path: string;
+	mode: RestoreMode;
+	sourceSha: string;
+	/** Выделенный диапазон в старом тексте, UTF-16 code units. Только для mode=fragment. */
+	start?: number;
+	end?: number;
+}
+
+export type RestoreTaskStatus = 'pending' | 'started' | 'applied' | 'error';
+
+/** Отложенное восстановление на устройство. Переживает закрытие/перезапуск хоста. */
+export interface RestoreTask extends RestoreInstruction {
+	id: string;
+	deviceId: string;
+	deviceName: string;
+	createdAt: number;
+	status: RestoreTaskStatus;
+	message?: string;
+	beforeSha?: string | null;
+	afterSha?: string;
+}
+
+export interface HistoryStats {
+	runCount: number;
+	changeCount: number;
+	deviceCount: number;
+	blobCount: number;
+	totalBytes: number;
+	oldestAt: number | null;
+	newestAt: number | null;
+}
+
+export interface RecordHistoryChangeInput {
+	runId: string;
+	deviceId: string;
+	deviceName: string;
+	path: string;
+	action: HistoryAction;
+	kind?: HistoryRunKind;
+	hostBefore?: string | null;
+	hostAfter?: string | null;
+	deviceBefore?: string | null;
+	deviceAfter?: string | null;
+}
+
+export interface RestoreToHostRequest {
+	deviceId: string;
+	deviceName: string;
+	path: string;
+	sourceSha: string;
+	mode: RestoreMode;
+	start?: number;
+	end?: number;
+}
 
 /**
  * Контекст, который плагин предоставляет менеджеру манифеста и серверу.

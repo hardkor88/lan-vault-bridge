@@ -669,3 +669,293 @@
 		flex-direction: column;
 	}
 }
+
+/* ---------- Устройства хоста: управление ---------- */
+.lan-sync-device-actions {
+	display: flex;
+	flex: 0 0 auto;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 6px;
+}
+
+.lan-sync-device-actions button {
+	margin: 0;
+}
+
+.lan-sync-blocked-title {
+	margin-top: 8px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-medium);
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+}
+
+.lan-sync-device-blocked {
+	border-style: dashed;
+	opacity: 0.86;
+}
+
+/* ---------- История синхронизаций хоста ---------- */
+.lan-history-modal {
+	gap: 10px;
+}
+
+.lan-history-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+}
+
+.lan-history-toolbar .lan-sync-hint {
+	flex: 1 1 320px;
+}
+
+.lan-history-body {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	max-height: 68vh;
+	overflow-y: auto;
+	padding-right: 4px;
+}
+
+.lan-history-stats {
+	padding: 8px 10px;
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.lan-history-device {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-primary);
+}
+
+.lan-history-device-summary {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 10px 12px;
+	cursor: pointer;
+}
+
+.lan-history-device-name {
+	font-weight: var(--font-medium);
+}
+
+.lan-history-device-meta {
+	margin-left: auto;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.lan-history-device-body {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 0 12px 12px 28px;
+}
+
+.lan-history-device-actions {
+	display: flex;
+	justify-content: flex-end;
+}
+
+.lan-history-task {
+	padding: 6px 9px;
+	border-radius: var(--radius-s);
+	background: var(--background-modifier-hover);
+	color: var(--text-accent);
+	font-size: var(--font-ui-smaller);
+}
+
+.lan-history-timeline {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	margin-left: 4px;
+	padding-left: 18px;
+}
+
+.lan-history-timeline::before {
+	content: '';
+	position: absolute;
+	top: 10px;
+	bottom: 10px;
+	left: 4px;
+	width: 2px;
+	background: var(--background-modifier-border);
+}
+
+.lan-history-run {
+	position: relative;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+}
+
+.lan-history-run.is-restore {
+	border-color: var(--text-accent);
+}
+
+.lan-history-run-summary {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 10px;
+	cursor: pointer;
+}
+
+.lan-history-dot {
+	position: absolute;
+	top: 12px;
+	left: -20px;
+	width: 12px;
+	height: 12px;
+	border: 2px solid var(--background-primary);
+	border-radius: 50%;
+	background: var(--text-accent);
+	box-shadow: 0 0 0 1px var(--background-modifier-border);
+}
+
+.lan-history-run.is-restore .lan-history-dot {
+	background: var(--text-success);
+}
+
+.lan-history-date {
+	font-variant-numeric: tabular-nums;
+	font-weight: var(--font-medium);
+}
+
+.lan-history-run-meta {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.lan-history-run-body {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 0 10px 10px;
+}
+
+.lan-history-change {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+}
+
+.lan-history-change-summary {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	padding: 6px 9px;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+}
+
+.lan-history-change-kind {
+	flex: 0 0 auto;
+	font-weight: var(--font-medium);
+}
+
+.lan-history-change-kind.is-deleted,
+.lan-history-change-kind.is-changed {
+	color: var(--text-error);
+}
+
+.lan-history-change-kind.is-created,
+.lan-history-change-kind.is-restored {
+	color: var(--text-success);
+}
+
+.lan-history-change-path {
+	overflow-wrap: anywhere;
+}
+
+.lan-history-change-body {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 4px 9px 10px;
+}
+
+.lan-history-source-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.lan-history-source-tab.is-active {
+	box-shadow: 0 0 0 2px var(--interactive-accent);
+}
+
+.lan-history-text {
+	max-height: 340px;
+	margin: 0;
+	padding: 10px;
+	overflow: auto;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary-alt, var(--background-secondary));
+	color: var(--text-normal);
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.45;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+	-webkit-user-select: text;
+	cursor: text;
+}
+
+.lan-history-text::selection {
+	background: var(--text-selection);
+}
+
+.lan-history-selection-hint {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.lan-history-selection-hint.has-selection {
+	color: var(--text-accent);
+	font-weight: var(--font-medium);
+}
+
+.lan-history-restore-controls {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+@media (max-width: 720px) {
+	.lan-sync-device-actions {
+		margin-left: auto;
+	}
+
+	.lan-history-body {
+		max-height: 64vh;
+	}
+
+	.lan-history-device-body {
+		padding-left: 12px;
+	}
+
+	.lan-history-restore-controls {
+		flex-direction: column;
+		align-items: stretch;
+	}
+
+	.lan-history-restore-controls button {
+		width: 100%;
+	}
+}

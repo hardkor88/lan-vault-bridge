@@ -3,6 +3,7 @@ import type { App } from 'obsidian';
 import { computeSyncDiff, normalizeManifest, sha256Hex } from './manifest';
 import type { ManifestManager } from './manifest';
 import type { DeviceRegistry } from './devices';
+import { HistoryStore, isSha256 } from './history-core';
 import type {
 	HubCommand,
 	HubCommandAckStatus,
@@ -94,6 +95,8 @@ const CORS_ALLOW_HEADERS = [
 	'X-Device-Name',
 	'X-Device-Version',
 	'X-Device-Platform',
+	'X-Sync-Run-Id',
+	'X-Host-Id',
 ].join(', ');
 
 /** Сколько секунд ждём устройство, прежде чем считать команду потерянной. */
@@ -112,7 +115,12 @@ const ACK_STATUSES: ReadonlySet<HubCommandAckStatus> = new Set<HubCommandAckStat
 	'review',
 	'identical',
 	'error',
+	'applied',
 ]);
+
+type ServerAuth =
+	| { kind: 'pairing' }
+	| { kind: 'device'; device: PairedDevice };
 
 /**
  * HTTP-сервер, который живёт только на desktop-версии Obsidian.
@@ -124,6 +132,7 @@ export class DesktopSyncServer {
 	private readonly getSettings: () => LanSyncSettings;
 	private readonly pluginVersion: string;
 	private readonly devices: DeviceRegistry;
+	private readonly history: HistoryStore | null;
 	private readonly onDevicesChanged: () => void;
 	private server: NodeHttpServer | null = null;
 	private port = 0;
@@ -139,6 +148,7 @@ export class DesktopSyncServer {
 		pluginVersion: string,
 		devices: DeviceRegistry,
 		onDevicesChanged: () => void = () => undefined,
+		history: HistoryStore | null = null,
 	) {
 		this.app = app;
 		this.manager = manager;
@@ -146,6 +156,7 @@ export class DesktopSyncServer {
 		this.pluginVersion = pluginVersion;
 		this.devices = devices;
 		this.onDevicesChanged = onDevicesChanged;
+		this.history = history;
 	}
 
 	get isRunning(): boolean {
@@ -211,6 +222,20 @@ export class DesktopSyncServer {
 		}
 		this.commands.clear();
 		this.notifyDevicesChanged();
+	}
+
+	/** Убирает очередь синхронизации удалённого устройства. */
+	dropDeviceCommands(deviceId: string): void {
+		let changed = false;
+		for (const [id, command] of this.commands) {
+			if (command.deviceId === deviceId) {
+				this.commands.delete(id);
+				changed = true;
+			}
+		}
+		if (changed) {
+			this.notifyDevicesChanged();
+		}
 	}
 
 	private resolveTargets(deviceIds?: string[]): PairedDevice[] {
@@ -444,10 +469,38 @@ export class DesktopSyncServer {
 			return;
 		}
 		try {
-			this.assertAuthorized(request);
-			this.recordClient(request);
 			const url = new URL(request.url ?? '/', 'http://localhost');
 			const route = url.pathname.replace(/\/+$/, '') || '/';
+			const auth = this.assertAuthorized(request);
+
+			if (route === '/api/pair') {
+				this.requireMethod(request, response, 'POST');
+				if (auth.kind !== 'pairing') {
+					throw new HttpError(
+						403,
+						t(
+							'Use the pairing code from the host QR code to pair this device.',
+							'Для сопряжения используйте код из QR-кода хоста.',
+						),
+						'pairing_code_required',
+					);
+				}
+				await this.handlePair(request, response);
+				return;
+			}
+
+			if (auth.kind !== 'device') {
+				throw new HttpError(
+					403,
+					t(
+						'This is a pairing code. The device must be paired first.',
+						'Это код сопряжения. Сначала устройство должно получить индивидуальный ключ.',
+					),
+					'pairing_required',
+				);
+			}
+			const device = auth.device;
+			this.recordClient(request);
 
 			if (route === '/api/ping') {
 				this.requireMethod(request, response, 'GET');
@@ -467,26 +520,54 @@ export class DesktopSyncServer {
 			}
 
 			if (route === '/api/hub/sync') {
-				this.requireMethod(request, response, 'POST');
-				await this.handleHubSync(request, response);
-				return;
+				throw new HttpError(
+					403,
+					t(
+						'Host administration is available only in the desktop plugin on the host.',
+						'Администрирование хоста доступно только в плагине на самом хосте.',
+					),
+					'host_only',
+				);
 			}
 
 			if (route === '/api/hub/commands') {
 				this.requireMethod(request, response, 'GET');
-				this.handleHubCommands(url, request, response);
+				await this.handleHubCommands(url, response, device);
 				return;
 			}
 
 			if (route === '/api/hub/commands/ack') {
 				this.requireMethod(request, response, 'POST');
-				await this.handleHubAck(request, response);
+				await this.handleHubAck(request, response, device);
+				return;
+			}
+
+			if (route === '/api/history/blob') {
+				if (request.method === 'POST') {
+					await this.handleHistoryBlobUpload(request, response);
+					return;
+				}
+				if (request.method === 'GET') {
+					await this.handleHistoryBlobGet(url, response, device);
+					return;
+				}
+				response.setHeader('Allow', 'GET, POST');
+				throw new HttpError(
+					405,
+					t('Method not allowed.', 'Метод не поддерживается'),
+					'method_not_allowed',
+				);
+			}
+
+			if (route === '/api/history/record') {
+				this.requireMethod(request, response, 'POST');
+				await this.handleHistoryRecord(request, response, device);
 				return;
 			}
 
 			if (route === '/api/file/tombstone') {
 				this.requireMethod(request, response, 'POST');
-				await this.handleTombstone(url, request, response, false);
+				await this.handleTombstone(url, request, response, false, device);
 				return;
 			}
 
@@ -496,11 +577,11 @@ export class DesktopSyncServer {
 					return;
 				}
 				if (request.method === 'POST') {
-					await this.handleUploadFile(url, request, response);
+					await this.handleUploadFile(url, request, response, device);
 					return;
 				}
 				if (request.method === 'DELETE') {
-					await this.handleTombstone(url, request, response, true);
+					await this.handleTombstone(url, request, response, true, device);
 					return;
 				}
 				response.setHeader('Allow', 'GET, POST, DELETE');
@@ -525,7 +606,8 @@ export class DesktopSyncServer {
 				return;
 			}
 			errorLog('Request handling failed.', error);
-			this.sendError(response, 500, errorMessage(error), 'internal_error');		}
+			this.sendError(response, 500, errorMessage(error), 'internal_error');
+		}
 	}
 
 	private applyCors(response: NodeServerResponse): void {
@@ -540,19 +622,7 @@ export class DesktopSyncServer {
 		response.setHeader('Cache-Control', 'no-store');
 	}
 
-	private assertAuthorized(request: NodeIncomingMessage): void {
-		const expected = this.getSettings().authToken.trim();
-		if (!expected) {
-			throw new HttpError(
-				503,
-				t(
-					'No authorization token is configured on the desktop. Open the {plugin} settings.',
-					'На ПК не сгенерирован токен авторизации. Откройте настройки {plugin}.',
-					{ plugin: 'LAN Vault Bridge' },
-				),
-				'server_not_paired',
-			);
-		}
+	private assertAuthorized(request: NodeIncomingMessage): ServerAuth {
 		const header = request.headers.authorization;
 		const value = Array.isArray(header) ? header[0] : header;
 		if (typeof value !== 'string' || !value.toLowerCase().startsWith('bearer ')) {
@@ -566,13 +636,106 @@ export class DesktopSyncServer {
 			);
 		}
 		const provided = value.slice(7).trim();
-		if (!safeEqual(provided, expected)) {
+		const pairingCode = this.getSettings().authToken.trim();
+		if (pairingCode && safeEqual(provided, pairingCode)) {
+			return { kind: 'pairing' };
+		}
+		const device = this.devices.findByToken(provided);
+		if (device) {
+			const headerId = (this.headerValue(request, 'x-device-id') ?? '').trim();
+			if (headerId && headerId !== device.id) {
+				throw new HttpError(
+					403,
+					t(
+						'The device key belongs to another device.',
+						'Ключ устройства принадлежит другому устройству.',
+					),
+					'device_mismatch',
+				);
+			}
+			const hostId = (this.headerValue(request, 'x-host-id') ?? '').trim();
+			if (hostId && hostId !== this.getSettings().deviceId) {
+				throw new HttpError(
+					409,
+					t(
+						'This device is paired with another host. Remove the old pairing first.',
+						'Это устройство привязано к другому хосту. Сначала отвяжите его от старого хоста.',
+					),
+					'wrong_host',
+				);
+			}
+			return { kind: 'device', device };
+		}
+		if (!pairingCode) {
 			throw new HttpError(
-				401,
-				t('Invalid authorization token.', 'Неверный токен авторизации'),
-				'unauthorized',
+				503,
+				t(
+					'No authorization token is configured on the host. Open the {plugin} settings.',
+					'На хосте не сгенерирован код сопряжения. Откройте настройки {plugin}.',
+					{ plugin: 'LAN Vault Bridge' },
+				),
+				'server_not_paired',
 			);
 		}
+		throw new HttpError(
+			401,
+			t('Invalid authorization token.', 'Неверный токен авторизации'),
+			'unauthorized',
+		);
+	}
+
+	private async handlePair(
+		request: NodeIncomingMessage,
+		response: NodeServerResponse,
+	): Promise<void> {
+		const id = (this.headerValue(request, 'x-device-id') ?? '').trim();
+		if (!id || id.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(id)) {
+			throw new HttpError(
+				400,
+				t('The device id is missing or invalid.', 'Идентификатор устройства отсутствует или некорректен.'),
+				'invalid_device_id',
+			);
+		}
+		if (id === this.getSettings().deviceId) {
+			throw new HttpError(
+				400,
+				t('The host cannot pair with itself.', 'Хост не может сопрячься сам с собой.'),
+				'invalid_device_id',
+			);
+		}
+		if (this.devices.isBlocked(id)) {
+			throw new HttpError(
+				403,
+				t(
+					'This device was removed by the host. Ask the host to allow it again.',
+					'Это устройство удалено хостом. Попросите хоста снова разрешить его.',
+				),
+				'device_revoked',
+			);
+		}
+		const result = await this.devices.issueCredential({
+			id,
+			name: this.getDeviceLabel(request),
+			version: this.headerValue(request, 'x-device-version') ?? '',
+			platform: this.headerValue(request, 'x-device-platform') ?? '',
+			address: this.remoteAddress(request),
+		});
+		if (!result) {
+			throw new HttpError(
+				400,
+				t('Could not pair this device.', 'Не удалось сопрячь это устройство.'),
+				'pair_failed',
+			);
+		}
+		this.notifyDevicesChanged();
+		this.sendJson(response, 200, {
+			status: 'ok',
+			deviceId: id,
+			deviceToken: result.token,
+			hostId: this.getSettings().deviceId,
+			hostName: this.manager.deviceName,
+			version: this.pluginVersion,
+		});
 	}
 
 	private requireMethod(
@@ -605,60 +768,16 @@ export class DesktopSyncServer {
 		}
 		await this.manager.reconcile();
 		const diff = computeSyncDiff(remote, this.manager.snapshot(), this.manager.deviceName);
-		this.sendJson(response, 200, diff);
-	}
-
-	private async handleHubSync(
-		request: NodeIncomingMessage,
-		response: NodeServerResponse,
-	): Promise<void> {
-		this.assertHubSyncEnabled();
-		const body = await this.readOptionalJson(request, 64 * 1024);
-		let deviceIds: string[] | undefined;
-		if (body !== null) {
-			if (typeof body !== 'object' || Array.isArray(body)) {
-				throw new HttpError(
-					400,
-					t(
-						'Expected a JSON object { "deviceIds": [...] }.',
-						'Ожидался JSON-объект { "deviceIds": [...] }',
-					),
-					'invalid_body',
-				);
-			}
-			const record = body as Record<string, unknown>;
-			const raw = record.deviceIds;
-			if (raw !== undefined) {
-				if (!Array.isArray(raw) || raw.length > 64) {
-					throw new HttpError(
-						400,
-						t('deviceIds must be an array of strings.', 'deviceIds должен быть массивом строк.'),
-						'invalid_body',
-					);
-				}
-				deviceIds = raw.filter((item): item is string => typeof item === 'string');
-			}
-		}
-		const result = this.requestSync(deviceIds);
-		this.sendJson(response, 200, result);
+		this.sendJson(response, 200, { ...diff, syncRunId: randomHex(8) });
 	}
 
 	private handleHubCommands(
 		url: URL,
-		request: NodeIncomingMessage,
 		response: NodeServerResponse,
+		device: PairedDevice,
 	): void {
-		const headerId = this.headerValue(request, 'x-device-id');
 		const queryId = url.searchParams.get('deviceId');
-		const deviceId = (queryId ?? headerId ?? '').trim();
-		if (!deviceId || !/^[A-Za-z0-9._:-]{1,128}$/.test(deviceId)) {
-			throw new HttpError(
-				400,
-				t('The deviceId parameter is required.', 'Параметр deviceId обязателен.'),
-				'missing_device_id',
-			);
-		}
-		if (headerId && headerId.trim() !== deviceId) {
+		if (queryId && queryId !== device.id) {
 			throw new HttpError(
 				403,
 				t(
@@ -676,7 +795,7 @@ export class DesktopSyncServer {
 		const now = Date.now();
 		let next: HubCommand | null = null;
 		for (const command of this.commands.values()) {
-			if (command.deviceId !== deviceId || command.status !== 'pending') {
+			if (command.deviceId !== device.id || command.status !== 'pending') {
 				continue;
 			}
 			if (!next || command.createdAt < next.createdAt) {
@@ -684,6 +803,23 @@ export class DesktopSyncServer {
 			}
 		}
 		if (!next) {
+			const task = this.history?.nextRestore(device.id) ?? null;
+			if (task) {
+				const payload: HubCommandNotice = {
+					id: task.id,
+					type: 'restore',
+					createdAt: task.createdAt,
+					hubName: this.manager.deviceName,
+					restore: {
+						path: task.path,
+						mode: task.mode,
+						sourceSha: task.sourceSha,
+						...(task.mode === 'fragment' ? { start: task.start, end: task.end } : {}),
+					},
+				};
+				this.sendJson(response, 200, { command: payload });
+				return;
+			}
 			this.sendJson(response, 200, { command: null });
 			return;
 		}
@@ -694,6 +830,7 @@ export class DesktopSyncServer {
 			type: next.type,
 			createdAt: next.createdAt,
 			hubName: next.hubName,
+			...(next.restore ? { restore: next.restore } : {}),
 		};
 		this.notifyDevicesChanged();
 		this.sendJson(response, 200, { command: payload });
@@ -702,6 +839,7 @@ export class DesktopSyncServer {
 	private async handleHubAck(
 		request: NodeIncomingMessage,
 		response: NodeServerResponse,
+		device: PairedDevice,
 	): Promise<void> {
 		const body = await this.readJson(request, 64 * 1024);
 		if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -724,52 +862,204 @@ export class DesktopSyncServer {
 				'invalid_body',
 			);
 		}
+		const ackStatus = status as HubCommandAckStatus;
+		const message = typeof record.message === 'string' ? record.message.trim().slice(0, 500) : '';
 		const command = this.commands.get(id);
-		if (!command) {
+		if (command) {
+			if (command.deviceId !== device.id) {
+				throw new HttpError(
+					403,
+					t(
+						'Only the addressed device can acknowledge this command.',
+						'Подтвердить команду может только то устройство, которому она адресована.',
+					),
+					'device_mismatch',
+				);
+			}
+			if (ackStatus === 'applied') {
+				throw new HttpError(
+					400,
+					t('A sync command cannot be acknowledged as applied.', 'Команду синхронизации нельзя подтвердить как applied.'),
+					'invalid_body',
+				);
+			}
+			command.status = ackStatus;
+			command.deliveredAt = command.deliveredAt ?? Date.now();
+			if (message) {
+				command.message = message;
+			} else {
+				delete command.message;
+			}
+			if (ackStatus === 'review' || ackStatus === 'identical') {
+				this.devices.markSynced(command.deviceId);
+			}
+			this.notifyDevicesChanged();
+			this.sendJson(response, 200, { ok: true });
+			return;
+		}
+
+		const task = this.history?.getRestore(id) ?? null;
+		if (!task || task.deviceId !== device.id) {
 			throw new HttpError(
 				404,
 				t('Unknown or expired command.', 'Неизвестная или устаревшая команда.'),
 				'command_not_found',
 			);
 		}
-		const headerId = (this.headerValue(request, 'x-device-id') ?? '').trim();
-		if (!headerId || headerId !== command.deviceId) {
+		if (ackStatus === 'started') {
+			await this.history?.startRestore(id);
+			this.notifyDevicesChanged();
+			this.sendJson(response, 200, { ok: true });
+			return;
+		}
+		if (ackStatus === 'error') {
+			await this.history?.failRestore(id, message || 'Restore failed on the device.');
+			this.notifyDevicesChanged();
+			this.sendJson(response, 200, { ok: true });
+			return;
+		}
+		if (ackStatus !== 'applied') {
 			throw new HttpError(
-				403,
+				400,
 				t(
-					'Only the addressed device can acknowledge this command.',
-					'Подтвердить команду может только то устройство, которому она адресована.',
+					'A restore can only be acknowledged as started, applied or error.',
+					'Восстановление можно подтвердить только как started, applied или error.',
 				),
-				'device_mismatch',
+				'invalid_body',
 			);
 		}
-		const ackStatus = status as HubCommandAckStatus;
-		command.status = ackStatus;
-		command.deliveredAt = command.deliveredAt ?? Date.now();
-		const message = typeof record.message === 'string' ? record.message.trim().slice(0, 500) : '';
-		if (message) {
-			command.message = message;
-		} else {
-			delete command.message;
+		const beforeRaw = record.beforeSha;
+		if (beforeRaw !== null && beforeRaw !== undefined && !isSha256(beforeRaw)) {
+			throw new HttpError(
+				400,
+				t('Invalid previous-version checksum.', 'Некорректная контрольная сумма прежней версии.'),
+				'invalid_body',
+			);
 		}
-		if (ackStatus === 'review' || ackStatus === 'identical') {
-			this.devices.markSynced(command.deviceId);
+		if (!isSha256(record.afterSha)) {
+			throw new HttpError(
+				400,
+				t('The restored-version checksum is missing.', 'Не указана контрольная сумма восстановленной версии.'),
+				'invalid_body',
+			);
+		}
+		const beforeSha = beforeRaw === null || beforeRaw === undefined ? null : beforeRaw;
+		let hostSha: string | null = null;
+		const stat = await this.manager.stat(task.path);
+		if (stat?.type === 'file') {
+			const hostData = await this.manager.readBinary(task.path);
+			if (hostData) {
+				hostSha = await this.history?.putBlob(hostData) ?? null;
+			}
+		}
+		try {
+			await this.history?.completeRestore(id, {
+				beforeSha,
+				afterSha: record.afterSha,
+				hostSha,
+			});
+		} catch (error) {
+			await this.history?.failRestore(id, errorMessage(error));
+			throw new HttpError(400, errorMessage(error), 'restore_history_failed');
 		}
 		this.notifyDevicesChanged();
 		this.sendJson(response, 200, { ok: true });
 	}
 
-	private assertHubSyncEnabled(): void {
-		if (!this.getSettings().hubSyncEnabled) {
+	private async handleHistoryBlobUpload(
+		request: NodeIncomingMessage,
+		response: NodeServerResponse,
+	): Promise<void> {
+		if (!this.history) {
+			throw new HttpError(503, t('History is unavailable.', 'История недоступна.'), 'history_unavailable');
+		}
+		const data = await this.readBody(request, this.maxPayloadBytes());
+		const sha256 = await this.history.putBlob(data);
+		this.sendJson(response, 200, { sha256, size: data.byteLength });
+	}
+
+	private async handleHistoryBlobGet(
+		url: URL,
+		response: NodeServerResponse,
+		device: PairedDevice,
+	): Promise<void> {
+		const sha = url.searchParams.get('sha256') ?? '';
+		if (!isSha256(sha) || !this.history) {
+			throw new HttpError(400, t('Invalid history checksum.', 'Некорректная контрольная сумма истории.'), 'invalid_sha');
+		}
+		const allowed = this.history.listRestores(device.id).some(
+			(task) => (task.status === 'pending' || task.status === 'started') && task.sourceSha === sha,
+		);
+		if (!allowed) {
 			throw new HttpError(
 				403,
 				t(
-					'Hub-initiated sync is disabled in the plugin settings.',
-					'Синхронизация по запросу хаба выключена в настройках плагина.',
+					'History versions are not directly accessible to devices. Only a queued restore payload can be fetched.',
+					'Версии истории напрямую устройствам недоступны. Можно получить только полезную нагрузку ожидающего восстановления.',
 				),
-				'hub_sync_disabled',
+				'history_blob_forbidden',
 			);
 		}
+		const data = await this.history.readBlob(sha);
+		if (!data) {
+			throw new HttpError(404, t('History version was not found.', 'Версия истории не найдена.'), 'history_not_found');
+		}
+		response.statusCode = 200;
+		response.setHeader('Content-Type', 'application/octet-stream');
+		response.setHeader('Content-Length', String(data.byteLength));
+		response.setHeader('X-File-Sha256', sha);
+		response.end(new Uint8Array(data));
+	}
+
+	private async handleHistoryRecord(
+		request: NodeIncomingMessage,
+		response: NodeServerResponse,
+		device: PairedDevice,
+	): Promise<void> {
+		if (!this.history) {
+			throw new HttpError(503, t('History is unavailable.', 'История недоступна.'), 'history_unavailable');
+		}
+		const body = await this.readJson(request, 64 * 1024);
+		if (!body || typeof body !== 'object' || Array.isArray(body)) {
+			throw new HttpError(400, t('Invalid history record.', 'Некорректная запись истории.'), 'invalid_body');
+		}
+		const record = body as Record<string, unknown>;
+		const runId = typeof record.runId === 'string' ? record.runId.trim() : '';
+		const path = typeof record.path === 'string' ? record.path : '';
+		const before = record.deviceBefore;
+		const after = record.deviceAfter;
+		if (
+			!runId || !/^[A-Za-z0-9._:-]{1,128}$/.test(runId) || !path
+			|| (before !== null && !isSha256(before)) || !isSha256(after)
+		) {
+			throw new HttpError(400, t('Invalid history record fields.', 'Некорректные поля записи истории.'), 'invalid_body');
+		}
+		const safePath = this.assertSafePath(path);
+		let hostSha: string | null = null;
+		const stat = await this.manager.stat(safePath);
+		if (stat?.type === 'file') {
+			const hostData = await this.manager.readBinary(safePath);
+			if (hostData) {
+				hostSha = await this.history.putBlob(hostData);
+			}
+		}
+		try {
+			await this.history.recordChange({
+				runId,
+				deviceId: device.id,
+				deviceName: this.devices.get(device.id)?.name ?? device.name,
+				path: safePath,
+				action: 'download',
+				kind: 'sync',
+				hostBefore: hostSha,
+				hostAfter: hostSha,
+				deviceBefore: before,
+				deviceAfter: after,
+			});
+		} catch (error) {
+			throw new HttpError(400, errorMessage(error), 'history_record_failed');
+		}
+		this.sendJson(response, 200, { ok: true });
 	}
 
 	/** Регистрирует устройство по заголовкам запроса: имя, версия, платформа, IP. */
@@ -806,17 +1096,6 @@ export class DesktopSyncServer {
 		const raw = request.headers[name];
 		const value = Array.isArray(raw) ? raw[0] : raw;
 		return typeof value === 'string' ? value : undefined;
-	}
-
-	private readOptionalJson(
-		request: NodeIncomingMessage,
-		limit: number,
-	): Promise<unknown | null> {
-		const declaredLength = this.headerValue(request, 'content-length');
-		if (!declaredLength || Number(declaredLength) === 0) {
-			return Promise.resolve(null);
-		}
-		return this.readJson(request, limit);
 	}
 
 	private async handleGetFile(url: URL, response: NodeServerResponse): Promise<void> {
@@ -875,6 +1154,7 @@ export class DesktopSyncServer {
 		url: URL,
 		request: NodeIncomingMessage,
 		response: NodeServerResponse,
+		device: PairedDevice,
 	): Promise<void> {
 		const path = this.getPathParam(url);
 		const maxBytes = this.maxPayloadBytes();
@@ -891,6 +1171,11 @@ export class DesktopSyncServer {
 				'file_too_large',
 			);
 		}
+		const runId = (this.headerValue(request, 'x-sync-run-id') ?? '').trim();
+		let hostBeforeSha: string | null | undefined;
+		if (this.history && runId) {
+			hostBeforeSha = await this.storeCurrentHostVersion(path);
+		}
 		const data = await this.readBody(request, maxBytes);
 		const stat = await this.manager.writeBinaryFile(path, data);
 		const sha256 = await sha256Hex(data);
@@ -901,6 +1186,27 @@ export class DesktopSyncServer {
 			data.byteLength,
 			this.getDeviceLabel(request),
 		);
+		if (this.history && runId && hostBeforeSha !== undefined) {
+			try {
+				const newSha = await this.history.putBlob(data);
+				if (hostBeforeSha !== newSha) {
+					await this.history.recordChange({
+						runId,
+						deviceId: device.id,
+						deviceName: this.devices.get(device.id)?.name ?? device.name,
+						path,
+						action: 'upload',
+						kind: 'sync',
+						hostBefore: hostBeforeSha,
+						hostAfter: newSha,
+						deviceBefore: newSha,
+						deviceAfter: newSha,
+					});
+				}
+			} catch (error) {
+				warnLog('Could not record the upload in history.', error);
+			}
+		}
 		this.sendJson(response, 200, metadata);
 	}
 
@@ -909,8 +1215,10 @@ export class DesktopSyncServer {
 		request: NodeIncomingMessage,
 		response: NodeServerResponse,
 		pathFromQuery: boolean,
+		device: PairedDevice,
 	): Promise<void> {
 		let path: string;
+		let bodyRecord: Record<string, unknown> | null = null;
 		if (pathFromQuery) {
 			path = this.getPathParam(url);
 		} else {
@@ -926,6 +1234,7 @@ export class DesktopSyncServer {
 				);
 			}
 			const record = body as Record<string, unknown>;
+			bodyRecord = record;
 			if (typeof record.path !== 'string') {
 				throw new HttpError(
 					400,
@@ -937,6 +1246,15 @@ export class DesktopSyncServer {
 				);
 			}
 			path = this.assertSafePath(record.path);
+		}
+		const historyRunId = typeof bodyRecord?.historyRunId === 'string'
+			? bodyRecord.historyRunId.trim()
+			: '';
+		const beforeRaw = bodyRecord?.historyDeviceBeforeSha;
+		const historyBefore = beforeRaw === null || isSha256(beforeRaw) ? beforeRaw : undefined;
+		let hostBeforeSha: string | null | undefined;
+		if (this.history && historyRunId && historyBefore !== undefined) {
+			hostBeforeSha = await this.storeCurrentHostVersion(path);
 		}
 
 		const stat = await this.manager.stat(path);
@@ -958,7 +1276,41 @@ export class DesktopSyncServer {
 			this.getDeviceLabel(request),
 			true,
 		);
+		if (this.history && historyRunId && historyBefore !== undefined && hostBeforeSha !== undefined) {
+			try {
+				await this.history.recordChange({
+					runId: historyRunId,
+					deviceId: device.id,
+					deviceName: this.devices.get(device.id)?.name ?? device.name,
+					path,
+					action: 'delete',
+					kind: 'sync',
+					hostBefore: hostBeforeSha,
+					hostAfter: null,
+					deviceBefore: historyBefore,
+					deviceAfter: null,
+				});
+			} catch (error) {
+				warnLog('Could not record the deletion in history.', error);
+			}
+		}
 		this.sendJson(response, 200, metadata ?? { status: 'ok', path });
+	}
+
+	/** Кладёт текущую версию файла хоста в историю и возвращает её SHA-256. */
+	private async storeCurrentHostVersion(path: string): Promise<string | null> {
+		if (!this.history) {
+			return null;
+		}
+		const stat = await this.manager.stat(path);
+		if (stat?.type !== 'file') {
+			return null;
+		}
+		const data = await this.manager.readBinary(path);
+		if (!data) {
+			return null;
+		}
+		return this.history.putBlob(data);
 	}
 
 	private getPathParam(url: URL): string {

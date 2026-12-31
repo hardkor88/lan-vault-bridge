@@ -1,12 +1,13 @@
 {
   "name": "lan-vault-bridge",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Sync your Obsidian vault bidirectionally over the local network with tombstone protection and conflict resolution.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-    "typecheck": "tsc -noEmit -skipLibCheck"
+    "typecheck": "tsc -noEmit -skipLibCheck",
+    "test": "node tests/run-tests.mjs"
   },
   "keywords": [
     "obsidian",

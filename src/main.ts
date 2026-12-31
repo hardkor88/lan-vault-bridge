@@ -1,22 +1,35 @@
 import { Notice, Platform, Plugin } from 'obsidian';
 import type {
+	BlockedDevice,
 	HubCommand,
 	HubCommandAckStatus,
 	HubDeviceView,
+	HubCommandNotice,
 	HubSyncRequestResult,
+	HistoryRun,
+	HistoryStats,
 	LanSyncSettings,
 	PingResponse,
+	RestoreTask,
+	RestoreToHostRequest,
 	SyncHost,
 	SyncRunOutcome,
 } from './types';
 import { DEFAULT_SERVER_PORT, DEFAULT_SETTINGS } from './types';
-import { ManifestManager } from './manifest';
+import { ManifestManager, sha256Hex } from './manifest';
 import { DeviceRegistry } from './devices';
 import { DesktopSyncServer } from './server';
 import { SyncClient } from './client';
+import {
+	HistoryStore,
+	MAX_FRAGMENT_TEXT_LENGTH,
+	newHistoryId,
+	restoreFragment,
+} from './history-core';
 import { LanSyncSettingTab } from './settings';
 import { SyncReviewModal } from './ui/SyncReviewModal';
 import { HubDevicesModal } from './ui/HubDevicesModal';
+import { HistoryModal } from './ui/HistoryModal';
 import { setUiLanguage, t } from './i18n';
 import { debugLog, errorLog, setDebugLogging, warnLog } from './logger';
 import {
@@ -24,7 +37,11 @@ import {
 	copyText,
 	createDeviceId,
 	detectLocalAddresses,
+	decodeUtf8,
 	errorMessage,
+	isPathIgnored,
+	isTextPath,
+	normalizeVaultPath,
 	randomHex,
 } from './utils';
 
@@ -37,6 +54,8 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	server: DesktopSyncServer | null = null;
 	/** Реестр устройств хаба; существует только на desktop. */
 	devices: DeviceRegistry | null = null;
+	/** История доступна только на хосте; на клиенте остаётся null. */
+	history: HistoryStore | null = null;
 
 	private statusBarEl: HTMLElement | null = null;
 	private syncClient: SyncClient | null = null;
@@ -47,6 +66,8 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	private hubPollTimer: number | null = null;
 	private hubPolling = false;
 	private reviewModalOpen = false;
+	/** ID текущего запуска синхронизации на хосте; к нему привязываются снимки. */
+	private currentSyncRunId: string | null = null;
 
 	override async onload(): Promise<void> {
 		await this.loadSettings();
@@ -58,6 +79,16 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		if (Platform.isDesktop) {
 			this.devices = new DeviceRegistry(this);
 			await this.devices.load();
+			const pluginDir = (this.manifest.dir ?? '').trim()
+				|| `${normalizeVaultPath(this.app.vault.configDir)}/plugins/${this.manifest.id}`;
+			this.history = new HistoryStore({
+				adapter: this.app.vault.adapter,
+				baseDir: pluginDir,
+				retentionDays: () => this.settings.historyRetentionDays,
+				maxBytes: () => this.settings.historyMaxMb * 1024 * 1024,
+			});
+			await this.history.load();
+			await this.history.prune();
 		}
 
 		this.addSettingTab(new LanSyncSettingTab(this.app, this));
@@ -67,7 +98,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		if (this.statusBarEl) {
 			this.statusBarEl.addClass('lan-sync-status');
 			this.registerDomEvent(this.statusBarEl, 'click', () => {
-				if (Platform.isDesktop && this.server?.isRunning) {
+				if (Platform.isDesktop && this.settings.hostMode) {
 					this.openHubDevices();
 					return;
 				}
@@ -94,7 +125,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		});
 
 		this.ready = true;
-		if (Platform.isDesktop && this.settings.serverEnabled) {
+		if (Platform.isDesktop && this.settings.hostMode) {
 			void this.startServer();
 		}
 	}
@@ -157,7 +188,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	}
 
 	async startServer(): Promise<void> {
-		if (!Platform.isDesktop || this.unloaded || !this.devices) {
+		if (!Platform.isDesktop || this.unloaded || !this.devices || !this.settings.hostMode) {
 			return;
 		}
 		await this.stopServer();
@@ -168,6 +199,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			this.manifest.version,
 			this.devices,
 			() => this.updateStatusBar(),
+			this.history,
 		);
 		try {
 			const port = await server.start();
@@ -197,7 +229,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 
 	async restartServer(): Promise<void> {
 		await this.stopServer();
-		if (this.settings.serverEnabled) {
+		if (this.settings.hostMode) {
 			await this.startServer();
 		}
 	}
@@ -219,6 +251,12 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		options: { origin?: 'user' | 'hub'; hubName?: string } = {},
 	): Promise<SyncRunOutcome> {
 		const origin = options.origin ?? 'user';
+		if (this.settings.hostMode) {
+			if (origin === 'user') {
+				this.openHubDevices();
+			}
+			return { status: 'not-configured' };
+		}
 		if (this.syncing || this.reviewModalOpen) {
 			new Notice(t('Sync is already running.', 'Синхронизация уже выполняется.'));
 			return { status: 'busy' };
@@ -271,6 +309,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			progress.hide();
 
 			if (diff.fileConflicts.length === 0 && diff.contentDiffs.length === 0) {
+				this.currentSyncRunId = null;
 				new Notice(
 					t(
 						'Vaults are identical: no changes found',
@@ -279,13 +318,16 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 				);
 				return { status: 'identical' };
 			}
+			this.currentSyncRunId = diff.syncRunId ?? null;
 			this.reviewModalOpen = true;
 			try {
 				new SyncReviewModal(this.app, this, diff, () => {
 					this.reviewModalOpen = false;
+					this.currentSyncRunId = null;
 				}).open();
 			} catch (error) {
 				this.reviewModalOpen = false;
+				this.currentSyncRunId = null;
 				throw error;
 			}
 			return { status: 'review' };
@@ -308,7 +350,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	/** Список известных устройств с онлайн-статусом и последней командой. */
 	getHubDevices(): HubDeviceView[] {
 		const registry = this.devices;
-		if (!registry) {
+		if (!registry || !Platform.isDesktop || !this.settings.hostMode) {
 			return [];
 		}
 		const devices = registry.list();
@@ -321,20 +363,22 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 				latest.set(command.deviceId, command);
 			}
 		}
+		const restores = this.history?.listRestores() ?? [];
 		return devices.map((device) => ({
 			device,
 			online: registry.isOnline(device),
 			command: latest.get(device.id) ?? null,
+			restore: restores.find((task) => task.deviceId === device.id) ?? null,
 		}));
 	}
 
 	/** Ставит команду синхронизации в очередь (только с ПК-хаба). */
 	requestHubSync(deviceIds?: string[]): HubSyncRequestResult {
-		if (!Platform.isDesktop) {
+		if (!Platform.isDesktop || !this.settings.hostMode) {
 			throw new Error(
 				t(
-					'Only the desktop hub can start sync with other devices.',
-					'Запускать синхронизацию с другими устройствами может только ПК-хаб.',
+					'Only the desktop host can start sync with other devices.',
+					'Запускать синхронизацию с другими устройствами может только десктоп-хост.',
 				),
 			);
 		}
@@ -396,10 +440,87 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	}
 
 	openHubDevices(): void {
-		if (!Platform.isDesktop) {
+		if (!Platform.isDesktop || !this.settings.hostMode) {
 			return;
 		}
 		new HubDevicesModal(this.app, this).open();
+	}
+
+	/** Открывает центральную историю хоста (все устройства или выбранное). */
+	openHistory(deviceId?: string): void {
+		if (!Platform.isDesktop || !this.settings.hostMode || !this.history) {
+			return;
+		}
+		new HistoryModal(this.app, this, deviceId).open();
+	}
+
+	getHistoryStats(): HistoryStats {
+		if (!this.history) {
+			return {
+				runCount: 0, changeCount: 0, deviceCount: 0, blobCount: 0,
+				totalBytes: 0, oldestAt: null, newestAt: null,
+			};
+		}
+		return this.history.stats();
+	}
+
+	getHistoryRuns(deviceId?: string): HistoryRun[] {
+		return this.history?.listRuns(deviceId) ?? [];
+	}
+
+	getBlockedHubDevices(): BlockedDevice[] {
+		if (!Platform.isDesktop || !this.settings.hostMode) {
+			return [];
+		}
+		return this.devices?.blockedDevices() ?? [];
+	}
+
+	async pruneHistory(): Promise<void> {
+		await this.history?.prune();
+	}
+
+	async clearHistoryForDevice(deviceId: string): Promise<void> {
+		if (!this.history || !this.settings.hostMode) {
+			return;
+		}
+		await this.history.clearDevice(deviceId);
+	}
+
+	async clearAllHistory(): Promise<void> {
+		if (!this.history || !this.settings.hostMode) {
+			return;
+		}
+		await this.history.clearAll();
+	}
+
+	/**
+	 * Удаляет устройство из списка хоста, отзывает его индивидуальный ключ и
+	 * запрещает повторное сопряжение под тем же id.
+	 */
+	async revokeHubDevice(deviceId: string): Promise<void> {
+		if (!Platform.isDesktop || !this.settings.hostMode || !this.devices) {
+			throw new Error(t('Only the host can remove devices.', 'Удалять устройства может только хост.'));
+		}
+		if (deviceId === this.settings.deviceId) {
+			throw new Error(t('The host cannot remove itself.', 'Хост не может удалить сам себя.'));
+		}
+		await this.devices.revoke(deviceId);
+		this.server?.dropDeviceCommands(deviceId);
+		for (const task of this.history?.listRestores(deviceId) ?? []) {
+			if (task.status === 'pending' || task.status === 'started') {
+				await this.history?.failRestore(task.id, t('The device was removed from the host.', 'Устройство удалено с хоста.'));
+			}
+		}
+		this.updateStatusBar();
+	}
+
+	/** Разрешает удалённому устройству снова пройти спаривание по QR-коду хоста. */
+	async unblockHubDevice(deviceId: string): Promise<void> {
+		if (!Platform.isDesktop || !this.settings.hostMode || !this.devices) {
+			throw new Error(t('Only the host can allow devices.', 'Разрешать устройства может только хост.'));
+		}
+		await this.devices.unblock(deviceId);
+		this.updateStatusBar();
 	}
 
 	/** Запускает/останавливает опрос хаба после смены настроек или видимости окна. */
@@ -425,10 +546,13 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	}
 
 	private canPollHub(): boolean {
-		if (!this.settings.hubSyncEnabled) {
+		if (this.settings.hostMode || !this.settings.hubSyncEnabled) {
 			return false;
 		}
-		if (!this.settings.clientHost.trim() || !this.settings.clientToken.trim()) {
+		if (
+			!this.settings.clientHost.trim()
+			|| (!this.settings.clientToken.trim() && !this.settings.pairingCode.trim())
+		) {
 			return false;
 		}
 		if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
@@ -456,6 +580,15 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			}
 			commandId = command.id;
 			await this.ackHubCommand(command.id, 'started');
+			if (command.type === 'restore') {
+				if (!command.restore) {
+					throw new Error(t('The host sent an invalid restore command.', 'Хост прислал некорректную команду восстановления.'));
+				}
+				const result = await this.applyRestoreCommand(command);
+				await this.ackHubCommand(command.id, 'applied', undefined, result);
+				commandId = null;
+				return;
+			}
 			const outcome = await this.runSync({ origin: 'hub', hubName: command.hubName });
 			switch (outcome.status) {
 				case 'review':
@@ -495,12 +628,99 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		id: string,
 		status: HubCommandAckStatus,
 		message?: string,
+		result?: { beforeSha: string | null; afterSha: string },
 	): Promise<void> {
 		try {
-			await this.getClient().ackHubCommand(id, status, message);
+			await this.getClient().ackHubCommand(id, status, message, result);
 		} catch (error) {
 			warnLog('Failed to acknowledge a hub command.', error);
 		}
+	}
+
+	/**
+	 * Выполняет команду хоста «вернуть версию/фрагмент». Текущая версия и результат
+	 * заранее загружаются в историю, чтобы подтверждённое восстановление не потерялось.
+	 */
+	private async applyRestoreCommand(
+		command: HubCommandNotice,
+	): Promise<{ beforeSha: string | null; afterSha: string }> {
+		const instruction = command.restore;
+		if (!instruction) {
+			throw new Error(t('The host sent an invalid restore command.', 'Хост прислал некорректную команду восстановления.'));
+		}
+		const path = normalizeVaultPath(instruction.path);
+		if (
+			!path || path !== instruction.path
+			|| isPathIgnored(path, this.app.vault.configDir, this.settings.excludedFolders)
+		) {
+			throw new Error(t('The restore path is not allowed.', 'Путь восстановления запрещён.'));
+		}
+		const client = this.getClient();
+		const source = await client.downloadHistoryBlob(instruction.sourceSha);
+		const stat = await this.manager.stat(path);
+		let current: ArrayBuffer | null = null;
+		if (stat?.type === 'file') {
+			current = await this.manager.readBinary(path);
+			if (!current) {
+				throw new Error(t('Could not read the current file.', 'Не удалось прочитать текущий файл.'));
+			}
+		}
+		let next: ArrayBuffer;
+		if (instruction.mode === 'fragment') {
+			if (!current) {
+				throw new Error(t(
+					'The file no longer exists on this device. Restore the whole file instead.',
+					'Файла на этом устройстве больше нет. Верните файл целиком.',
+				));
+			}
+			if (!isTextPath(path)) {
+				throw new Error(t('Only text files support fragment restore.', 'Восстановление фрагмента доступно только для текстовых файлов.'));
+			}
+			const oldText = decodeUtf8(source);
+			const currentText = decodeUtf8(current);
+			if (oldText.length > MAX_FRAGMENT_TEXT_LENGTH || currentText.length > MAX_FRAGMENT_TEXT_LENGTH) {
+				throw new Error(t('The file is too large for fragment restore. Restore the whole file.', 'Файл слишком большой для восстановления фрагмента. Верните файл целиком.'));
+			}
+			const start = instruction.start ?? -1;
+			const end = instruction.end ?? -1;
+			if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > oldText.length) {
+				throw new Error(t('The selected fragment is invalid.', 'Выбранный фрагмент некорректен.'));
+			}
+			const restored = restoreFragment(oldText, currentText, start, end);
+			if (!restored.changed) {
+				next = current;
+			} else {
+				const encoded = new TextEncoder().encode(restored.text);
+				next = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
+			}
+		} else {
+			next = source;
+		}
+		const beforeSha = current ? await sha256Hex(current) : null;
+		const afterSha = await sha256Hex(next);
+		if (current) {
+			const uploaded = await client.uploadHistoryBlob(current);
+			if (uploaded !== beforeSha) {
+				throw new Error(t('History checksum mismatch.', 'Контрольная сумма истории не совпала.'));
+			}
+		}
+		if (!current || afterSha !== beforeSha) {
+			const uploaded = await client.uploadHistoryBlob(next);
+			if (uploaded !== afterSha) {
+				throw new Error(t('History checksum mismatch.', 'Контрольная сумма истории не совпала.'));
+			}
+		}
+		if (instruction.mode === 'file' || !current || afterSha !== beforeSha) {
+			const written = await this.manager.writeBinaryFile(path, next);
+			await this.manager.recordFileState(
+				path,
+				afterSha,
+				written?.mtime ?? Date.now(),
+				next.byteLength,
+				this.getDeviceName(),
+			);
+		}
+		return { beforeSha, afterSha };
 	}
 
 	/** Uploads a local file to the desktop and records the new state in the manifest. */
@@ -515,7 +735,12 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 				),
 			);
 		}
-		const metadata = await this.getClient().uploadFile(path, data, this.getDeviceName());
+		const metadata = await this.getClient().uploadFile(
+			path,
+			data,
+			this.getDeviceName(),
+			this.currentSyncRunId,
+		);
 		const stat = await this.manager.stat(path);
 		await this.manager.recordFileState(
 			path,
@@ -528,7 +753,30 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 
 	/** Downloads a file from the desktop and records its state in the manifest. */
 	async downloadPath(path: string): Promise<void> {
-		const downloaded = await this.getClient().downloadFile(path);
+		const client = this.getClient();
+		const runId = this.currentSyncRunId;
+		const downloaded = await client.downloadFile(path);
+		let oldSha: string | null = null;
+		let oldData: ArrayBuffer | null = null;
+		if (runId) {
+			const oldStat = await this.manager.stat(path);
+			if (oldStat?.type === 'file') {
+				oldData = await this.manager.readBinary(path);
+				if (!oldData) {
+					throw new Error(t(
+						'Could not read the current file before replacing it.',
+						'Не удалось прочитать текущий файл перед заменой.',
+					));
+				}
+				oldSha = await sha256Hex(oldData);
+				if (oldSha !== downloaded.sha256) {
+					const uploaded = await client.uploadHistoryBlob(oldData);
+					if (uploaded !== oldSha) {
+						throw new Error(t('History checksum mismatch.', 'Контрольная сумма истории не совпала.'));
+					}
+				}
+			}
+		}
 		const stat = await this.manager.writeBinaryFile(path, downloaded.data);
 		await this.manager.recordFileState(
 			path,
@@ -537,13 +785,197 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			downloaded.size,
 			this.getDeviceName(),
 		);
+		if (runId && oldSha !== downloaded.sha256) {
+			try {
+				await client.recordDownloadHistory(runId, path, oldSha, downloaded.sha256);
+			} catch (error) {
+				warnLog('Could not record the download in history.', error);
+				new Notice(t(
+					'File received, but its history entry was not saved.',
+					'Файл получен, но запись о нём в истории не сохранилась.',
+				));
+			}
+		}
 	}
 
 	/** Deletes the file on the phone and the desktop; both sides get a tombstone. */
 	async deleteEverywhere(path: string): Promise<void> {
-		await this.getClient().tombstoneFile(path, this.getDeviceName());
+		const client = this.getClient();
+		const runId = this.currentSyncRunId;
+		let beforeSha: string | null = null;
+		if (runId) {
+			const stat = await this.manager.stat(path);
+			if (stat?.type === 'file') {
+				const old = await this.manager.readBinary(path);
+				if (!old) {
+					throw new Error(t(
+						'Could not read the current file before deleting it.',
+						'Не удалось прочитать текущий файл перед удалением.',
+					));
+				}
+				beforeSha = await sha256Hex(old);
+				const uploaded = await client.uploadHistoryBlob(old);
+				if (uploaded !== beforeSha) {
+					throw new Error(t('History checksum mismatch.', 'Контрольная сумма истории не совпала.'));
+				}
+			}
+		}
+		await client.tombstoneFile(path, this.getDeviceName(), runId, beforeSha);
 		await this.manager.removeLocal(path);
 		await this.manager.markTombstone(path, this.getDeviceName(), true);
+	}
+
+	/**
+	 * Возвращает выбранную старую версию (или выделенный фрагмент) на ПК-хост.
+	 * Текущая версия перед заменой сохраняется в историю.
+	 */
+	async restoreToHost(request: RestoreToHostRequest): Promise<{ restored: boolean; path: string }> {
+		if (!Platform.isDesktop || !this.settings.hostMode || !this.history) {
+			throw new Error(t('History restore is available only on the host.', 'Восстановление из истории доступно только на хосте.'));
+		}
+		const path = normalizeVaultPath(request.path);
+		if (
+			!path || path !== request.path
+			|| isPathIgnored(path, this.app.vault.configDir, this.settings.excludedFolders)
+		) {
+			throw new Error(t('The restore path is not allowed.', 'Путь восстановления запрещён.'));
+		}
+		const source = await this.history.readBlob(request.sourceSha);
+		if (!source) {
+			throw new Error(t('This history version is no longer available.', 'Эта версия истории больше недоступна.'));
+		}
+		const stat = await this.manager.stat(path);
+		let current: ArrayBuffer | null = null;
+		if (stat?.type === 'file') {
+			current = await this.manager.readBinary(path);
+			if (!current) {
+				throw new Error(t('Could not read the current file.', 'Не удалось прочитать текущий файл.'));
+			}
+		}
+		let next: ArrayBuffer = source;
+		if (request.mode === 'fragment') {
+			if (!current) {
+				throw new Error(t(
+					'The file no longer exists on the PC. Restore the whole file instead.',
+					'Файла на ПК больше нет. Верните файл целиком.',
+				));
+			}
+			if (!isTextPath(path)) {
+				throw new Error(t('Only text files support fragment restore.', 'Восстановление фрагмента доступно только для текстовых файлов.'));
+			}
+			const oldText = decodeUtf8(source);
+			const currentText = decodeUtf8(current);
+			if (oldText.length > MAX_FRAGMENT_TEXT_LENGTH || currentText.length > MAX_FRAGMENT_TEXT_LENGTH) {
+				throw new Error(t('The file is too large for fragment restore. Restore the whole file.', 'Файл слишком большой для восстановления фрагмента. Верните файл целиком.'));
+			}
+			const start = request.start ?? -1;
+			const end = request.end ?? -1;
+			if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > oldText.length) {
+				throw new Error(t('The selected fragment is invalid.', 'Выбранный фрагмент некорректен.'));
+			}
+			const restored = restoreFragment(oldText, currentText, start, end);
+			if (!restored.changed) {
+				new Notice(t('Nothing changed: this fragment is already in the current file.', 'Ничего не изменено: этот фрагмент уже есть в текущем файле.'));
+				return { restored: false, path };
+			}
+			const encoded = new TextEncoder().encode(restored.text);
+			next = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
+		}
+		const oldSha = current ? await sha256Hex(current) : null;
+		const newSha = await sha256Hex(next);
+		if (oldSha === newSha) {
+			new Notice(t('The file on the PC already has this content.', 'На ПК уже лежит это содержимое.'));
+			return { restored: false, path };
+		}
+		if (current) {
+			await this.history.putBlob(current);
+		}
+		await this.history.putBlob(next);
+		const written = await this.manager.writeBinaryFile(path, next);
+		await this.manager.recordFileState(
+			path,
+			newSha,
+			written?.mtime ?? Date.now(),
+			next.byteLength,
+			this.getDeviceName(),
+		);
+		await this.history.recordChange({
+			runId: newHistoryId(),
+			deviceId: request.deviceId,
+			deviceName: request.deviceName || t('LAN client', 'LAN-клиент'),
+			path,
+			action: 'restore',
+			kind: 'restore',
+			hostBefore: oldSha,
+			hostAfter: newSha,
+		});
+		new Notice(t(
+			'History version restored on the PC. It will reach the other device on the next sync.',
+			'Версия восстановлена на ПК. На устройство она попадёт при следующей синхронизации.',
+		));
+		return { restored: true, path };
+	}
+
+	/** Ставит восстановление в постоянную очередь хоста для конкретного устройства. */
+	async restoreToDevice(request: RestoreToHostRequest): Promise<RestoreTask> {
+		if (!Platform.isDesktop || !this.settings.hostMode || !this.history || !this.devices) {
+			throw new Error(t('History restore is available only on the host.', 'Восстановление из истории доступно только на хосте.'));
+		}
+		const device = this.devices.get(request.deviceId);
+		if (!device) {
+			throw new Error(t('This device is no longer paired with the host.', 'Это устройство больше не сопряжено с хостом.'));
+		}
+		if (!this.server?.isRunning) {
+			throw new Error(t('The host server is not running. Start it before restoring to a device.', 'Сервер хоста не запущен. Запустите его перед восстановлением на устройство.'));
+		}
+		if (!this.settings.hubSyncEnabled) {
+			throw new Error(t('Hub commands are disabled in the host settings.', 'Команды хоста выключены в настройках.'));
+		}
+		if (this.history.hasActiveRestore(device.id)) {
+			throw new Error(t(
+				'A restore is already waiting for this device. Wait until it finishes.',
+				'Для этого устройства уже ожидает восстановление. Дождитесь его выполнения.',
+			));
+		}
+		const path = normalizeVaultPath(request.path);
+		const source = await this.history.readBlob(request.sourceSha);
+		if (!source || !path) {
+			throw new Error(t('This history version is no longer available.', 'Эта версия истории больше недоступна.'));
+		}
+		const instruction = {
+			path,
+			mode: request.mode,
+			sourceSha: request.sourceSha,
+			...(request.mode === 'fragment' ? { start: request.start, end: request.end } : {}),
+		};
+		if (request.mode === 'fragment') {
+			if (!isTextPath(path)) {
+				throw new Error(t('Only text files support fragment restore.', 'Восстановление фрагмента доступно только для текстовых файлов.'));
+			}
+			const oldText = decodeUtf8(source);
+			const start = request.start ?? -1;
+			const end = request.end ?? -1;
+			if (
+				oldText.length > MAX_FRAGMENT_TEXT_LENGTH
+				|| !Number.isInteger(start) || !Number.isInteger(end)
+				|| start < 0 || end <= start || end > oldText.length
+			) {
+				throw new Error(t('The selected fragment is invalid.', 'Выбранный фрагмент некорректен.'));
+			}
+			instruction.start = start;
+			instruction.end = end;
+		}
+		const task = await this.history.enqueueRestore({
+			deviceId: device.id,
+			deviceName: device.name,
+			...instruction,
+		});
+		new Notice(t(
+			'Restore queued for “{device}”. It will run when Obsidian on that device is open and connected.',
+			'Восстановление поставлено в очередь для «{device}». Оно выполнится, когда Obsidian на устройстве будет открыт и на связи.',
+			{ device: device.name },
+		), 8000);
+		return task;
 	}
 
 	readLocalBinary(path: string): Promise<ArrayBuffer | null> {
@@ -560,6 +992,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			this.syncClient = new SyncClient(
 				() => this.settings,
 				() => this.manifest.version,
+				() => this.saveSettings(),
 			);
 		}
 		return this.syncClient;
@@ -585,6 +1018,38 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		}
 		if (typeof this.settings.debugLogging !== 'boolean') {
 			this.settings.debugLogging = false;
+		}
+		if (typeof loaded?.hostMode === 'boolean') {
+			this.settings.hostMode = Platform.isDesktop && loaded.hostMode;
+		} else {
+			// 2.0: устройство с запущенным сервером становится хостом, телефон — клиентом.
+			this.settings.hostMode = Platform.isDesktop && loaded?.serverEnabled !== false;
+		}
+		this.settings.serverEnabled = this.settings.hostMode;
+		if (typeof this.settings.pairingCode !== 'string') {
+			this.settings.pairingCode = '';
+		}
+		if (typeof this.settings.hostId !== 'string') {
+			this.settings.hostId = '';
+		}
+		if (!this.settings.hostId && !this.settings.pairingCode && this.settings.clientToken) {
+			// В 2.0 в clientToken лежал общий токен. Теперь это код первичного сопряжения.
+			this.settings.pairingCode = this.settings.clientToken;
+			this.settings.clientToken = '';
+		}
+		if (
+			!Number.isInteger(this.settings.historyRetentionDays)
+			|| this.settings.historyRetentionDays < 1
+			|| this.settings.historyRetentionDays > 365
+		) {
+			this.settings.historyRetentionDays = DEFAULT_SETTINGS.historyRetentionDays;
+		}
+		if (
+			!Number.isFinite(this.settings.historyMaxMb)
+			|| this.settings.historyMaxMb < 16
+			|| this.settings.historyMaxMb > 102400
+		) {
+			this.settings.historyMaxMb = DEFAULT_SETTINGS.historyMaxMb;
 		}
 		if (typeof this.settings.hubSyncEnabled !== 'boolean') {
 			this.settings.hubSyncEnabled = true;
@@ -652,7 +1117,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			id: 'restart-server',
 			name: t('Restart LAN server', 'Перезапустить LAN-сервер'),
 			checkCallback: (checking) => {
-				if (!Platform.isDesktop) {
+				if (!Platform.isDesktop || !this.settings.hostMode) {
 					return false;
 				}
 				if (!checking) {
@@ -665,7 +1130,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 			id: 'copy-connection',
 			name: t('Copy connection string (JSON)', 'Скопировать строку подключения (JSON)'),
 			checkCallback: (checking) => {
-				if (!Platform.isDesktop) {
+				if (!Platform.isDesktop || !this.settings.hostMode) {
 					return false;
 				}
 				if (!checking) {
@@ -676,9 +1141,9 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		});
 		this.addCommand({
 			id: 'hub-devices',
-			name: t('Hub: connected devices', 'Хаб: подключённые устройства'),
+			name: t('Host: connected devices', 'Хост: подключённые устройства'),
 			checkCallback: (checking) => {
-				if (!Platform.isDesktop || !this.server?.isRunning) {
+				if (!Platform.isDesktop || !this.settings.hostMode) {
 					return false;
 				}
 				if (!checking) {
@@ -690,12 +1155,13 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		this.addCommand({
 			id: 'hub-sync-all',
 			name: t(
-				'Hub: sync with all devices',
-				'Хаб: синхронизировать со всеми устройствами',
+				'Host: sync with all devices',
+				'Хост: синхронизировать со всеми устройствами',
 			),
 			checkCallback: (checking) => {
 				if (
 					!Platform.isDesktop
+					|| !this.settings.hostMode
 					|| !this.settings.hubSyncEnabled
 					|| !this.server?.isRunning
 				) {
@@ -703,6 +1169,19 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 				}
 				if (!checking) {
 					void this.triggerHubSync();
+				}
+				return true;
+			},
+		});
+		this.addCommand({
+			id: 'host-history',
+			name: t('Host: sync history', 'Хост: история синхронизаций'),
+			checkCallback: (checking) => {
+				if (!Platform.isDesktop || !this.settings.hostMode) {
+					return false;
+				}
+				if (!checking) {
+					this.openHistory();
 				}
 				return true;
 			},
@@ -817,18 +1296,16 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 		let text: string;
 		if (this.syncing) {
 			text = t('LAN: syncing…', 'LAN: синхронизация…');
-		} else if (Platform.isDesktop) {
+		} else if (Platform.isDesktop && this.settings.hostMode) {
 			if (this.server?.isRunning) {
 				const count = this.devices?.size ?? 0;
 				text = t(
-					'LAN: server :{port} · {count} device(s)',
-					'LAN: сервер :{port} · {count} устр.',
+					'LAN: host :{port} · {count} device(s)',
+					'LAN: хост :{port} · {count} устр.',
 					{ port: this.server.getPort(), count },
 				);
-			} else if (this.settings.serverEnabled) {
-				text = t('LAN: server not running', 'LAN: сервер не запущен');
 			} else {
-				text = t('LAN: server off', 'LAN: сервер выкл.');
+				text = t('LAN: host is not running', 'LAN: хост не запущен');
 			}
 		} else {
 			text = this.settings.clientHost
@@ -840,7 +1317,7 @@ export default class LanSyncPlugin extends Plugin implements SyncHost {
 	}
 
 	private statusBarTitle(): string {
-		if (Platform.isDesktop && this.server?.isRunning) {
+		if (Platform.isDesktop && this.settings.hostMode && this.server?.isRunning) {
 			const devices = this.getHubDevices();
 			if (devices.length === 0) {
 				return t(
